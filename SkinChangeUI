@@ -1,0 +1,2216 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local MarketplaceService = game:GetService("MarketplaceService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local Shared = ReplicatedStorage:WaitForChild("Shared")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+local Skins = require(Shared.Data.Skins)
+local Products = require(Shared.Data.Products)
+local Rules = require(Shared.UpdateRules)
+local NumberFormat = require(Shared.NumberFormat)
+local UIKit = require(script.Parent.UIKit)
+local DataClient = require(script.Parent.DataClient)
+local Toasts = require(script.Parent.Toasts)
+local HUD = require(script.Parent.HUD)
+local SkinStage = require(script.Parent.SkinStage)
+local Juice = require(script.Parent.Juice)
+local RodSkinsUI = require(script.Parent.RodSkinsUI)
+local PrismaticCrateUI = require(script.Parent.PrismaticCrateUI)
+
+local SkinCrateUI = {}
+SkinCrateUI.__index = SkinCrateUI
+
+local K = UIKit.Colors
+local C = Color3.fromRGB
+local MID = Vector2.new(0.5, 0.5)
+local LEFT = Enum.TextXAlignment.Left
+local RIGHT = Enum.TextXAlignment.Right
+local ROBUX = utf8.char(0xE002)
+local PANEL = C(28, 40, 92)
+local PANEL2 = C(18, 24, 58)
+local CARD_W, CARD_H, CARD_GAP = 158, 196, 12
+
+local function vfx(name: string)
+	return require(ReplicatedStorage:WaitForChild("ChristmasVFX"):WaitForChild(name))
+end
+
+function SkinCrateUI.new()
+	local self = setmetatable({}, SkinCrateUI)
+	self.Player = Players.LocalPlayer
+	self.CrateUI = PrismaticCrateUI.Shared
+	self.PirateUI = PrismaticCrateUI.new(Skins.Pirate, "PirateCrateGui")
+	self.Prices = {}
+	self.Open = false
+	self.Mode = "crate"
+	self.Selected = nil
+	self.Cards = {}
+	self.Revealing = false
+	self.Tapped = false
+	self.Pictures = {}
+	self.Auras = {}
+	return self
+end
+
+function SkinCrateUI:Owned(id: string): number
+	local owned = DataClient.Get("SkinsOwned")
+	return if type(owned) == "table" then math.max(0, math.floor(tonumber(owned[id]) or 0)) else 0
+end
+
+function SkinCrateUI:Equipped(): string
+	local e = DataClient.Get("EquippedSkin")
+	return if type(e) == "string" then e else ""
+end
+
+function SkinCrateUI:EquippedRod(): string?
+	return DataClient.Get("EquippedRod")
+end
+
+function SkinCrateUI:SourceText(skin): string
+	if skin.source == "crate" then
+		return skin.chance .. "% chance"
+	elseif skin.source == "mission" then
+		return "Mission reward"
+	elseif skin.source == "bundle" then
+		return "Winter Bundle"
+	elseif skin.source == "advent" then
+		return "Advent Calendar"
+	end
+	return ""
+end
+
+local FxMirror = {}
+FxMirror.__index = FxMirror
+FxMirror.Active = {}
+FxMirror.MAX = 22
+FxMirror.RATE = 2.2
+FxMirror.MIN_RATE = 0.7
+FxMirror.SIZE_BOOST = 2.5
+FxMirror.MIN_PX = 0.08
+FxMirror.MAX_PX = 0.5 -- the largest particle
+FxMirror.EDGE = 0.05
+FxMirror.Running = false
+
+local SPIN_REACH = math.sqrt(0.5)
+
+local FLIP_GRID = {
+	[Enum.ParticleFlipbookLayout.Grid2x2] = 2,
+	[Enum.ParticleFlipbookLayout.Grid4x4] = 4,
+	[Enum.ParticleFlipbookLayout.Grid8x8] = 8,
+}
+
+local function numAt(seq: NumberSequence, t: number): number
+	local k = seq.Keypoints
+	for i = 1, #k - 1 do
+		if t <= k[i + 1].Time then
+			local a, b = k[i], k[i + 1]
+			return a.Value + (b.Value - a.Value) * ((t - a.Time) / math.max(b.Time - a.Time, 1e-6))
+		end
+	end
+	return k[#k].Value
+end
+
+local function colorAt(seq: ColorSequence, t: number): Color3
+	local k = seq.Keypoints
+	for i = 1, #k - 1 do
+		if t <= k[i + 1].Time then
+			local a, b = k[i], k[i + 1]
+			return a.Value:Lerp(b.Value, (t - a.Time) / math.max(b.Time - a.Time, 1e-6))
+		end
+	end
+	return k[#k].Value
+end
+
+local function between(r: NumberRange): number
+	return r.Min + (r.Max - r.Min) * math.random()
+end
+
+function FxMirror.Capture(model: Instance): { any }
+	local list = {}
+	for _, e in model:GetDescendants() do
+		if e:IsA("ParticleEmitter") and e.Texture ~= "" then
+			local parent = e.Parent
+			if parent and (parent:IsA("BasePart") or parent:IsA("Attachment")) then
+				table.insert(list, {
+					src = parent,
+					texture = e.Texture,
+					color = e.Color,
+					sizeSeq = e.Size,
+					alpha = e.Transparency,
+					life = e.Lifetime,
+					rate = math.max(e.Rate, FxMirror.MIN_RATE) * FxMirror.RATE,
+					speed = e.Speed,
+					spread = e.SpreadAngle,
+					dir = e.EmissionDirection,
+					accel = e.Acceleration,
+					drag = e.Drag,
+					rot = e.Rotation,
+					rotSpeed = e.RotSpeed,
+					grid = FLIP_GRID[e.FlipbookLayout],
+					fps = between(e.FlipbookFramerate),
+					flipMode = e.FlipbookMode,
+					acc = math.random(),
+				})
+			end
+		end
+	end
+	return list
+end
+
+function FxMirror.new(vp: ViewportFrame, cam: Camera, emitters: { any })
+	local self = setmetatable({}, FxMirror)
+	self.Vp = vp
+	self.Cam = cam
+	self.Emitters = emitters
+	self.Live = {}
+	self.Shown = false
+	self.NextCheck = 0
+	local layer = Instance.new("Frame")
+	layer.Name = "RodFx"
+	layer.BackgroundTransparency = 1
+	layer.Size = vp.Size
+	layer.Position = vp.Position
+	layer.AnchorPoint = vp.AnchorPoint
+	layer.ClipsDescendants = true
+	layer.ZIndex = vp.ZIndex + 1
+	layer.Parent = vp.Parent
+	vp.Destroying:Connect(function()
+		layer:Destroy()
+	end)
+	self.Layer = layer
+	table.insert(FxMirror.Active, self)
+	FxMirror.Start()
+	return self
+end
+
+local function overlaps(aPos: Vector2, aSize: Vector2, bPos: Vector2, bSize: Vector2): boolean
+	return aPos.X < bPos.X + bSize.X and bPos.X < aPos.X + aSize.X and aPos.Y < bPos.Y + bSize.Y and bPos.Y < aPos.Y + aSize.Y
+end
+
+local function shownOnScreen(obj: GuiObject?): boolean
+	local node: Instance? = obj
+	if not obj or not node or not node:IsDescendantOf(game) then
+		return false
+	end
+	local pos, size = obj.AbsolutePosition, obj.AbsoluteSize
+	if size.X < 4 then
+		return false
+	end
+	while node do
+		if node:IsA("GuiObject") and not node.Visible then
+			return false
+		elseif node:IsA("ScrollingFrame") and not overlaps(pos, size, node.AbsolutePosition, node.AbsoluteSize) then
+			return false
+		elseif node:IsA("LayerCollector") then
+			if not node.Enabled then
+				return false
+			end
+			if node:IsA("ScreenGui") and not overlaps(pos, size, Vector2.zero, node.AbsoluteSize) then
+				return false
+			end
+			return true
+		end
+		local parent = node.Parent
+		if parent and parent:IsA("ScreenGui") and parent.Name == "Windows" then
+			local win = UIKit.Windows[node.Name]
+			if win and not win.IsOpen then
+				return false
+			end
+		end
+		node = parent
+	end
+	return false
+end
+
+function FxMirror:IsShown(): boolean
+	return shownOnScreen(self.Vp)
+end
+
+function FxMirror:Rotated(): boolean
+	local node: Instance? = self.Layer
+	while node do
+		if node:IsA("LayerCollector") then
+			return false
+		elseif node:IsA("GuiObject") and node.Rotation ~= 0 then
+			return true
+		end
+		node = node.Parent
+	end
+	return false
+end
+
+function FxMirror:Clear()
+	for _, p in self.Live do
+		p.gui:Destroy()
+	end
+	table.clear(self.Live)
+end
+
+function FxMirror:Spawn(em)
+	local src = em.src
+	if not src.Parent then
+		return
+	end
+	local cf, s
+	if src:IsA("BasePart") then
+		cf, s = src.CFrame, src.Size
+	else
+		cf, s = src.WorldCFrame, Vector3.new(0.3, 0.3, 0.3)
+	end
+	local at = cf * Vector3.new((math.random() - 0.5) * s.X, (math.random() - 0.5) * s.Y, (math.random() - 0.5) * s.Z)
+	local dir = cf:VectorToWorldSpace(Vector3.FromNormalId(em.dir))
+	local up = if math.abs(dir.Y) > 0.95 then Vector3.xAxis else Vector3.yAxis
+	local aim = CFrame.lookAt(Vector3.zero, dir, up) * CFrame.Angles(math.rad((math.random() * 2 - 1) * em.spread.X), math.rad((math.random() * 2 - 1) * em.spread.Y), 0)
+	local gui
+	local image
+	if em.grid then
+		gui = Instance.new("Frame")
+		gui.BackgroundTransparency = 1
+		gui.ClipsDescendants = true
+		image = Instance.new("ImageLabel")
+		image.BackgroundTransparency = 1
+		image.Size = UDim2.fromScale(em.grid, em.grid)
+		image.Image = em.texture
+		image.ZIndex = self.Layer.ZIndex
+		image.Parent = gui
+	else
+		gui = Instance.new("ImageLabel")
+		gui.BackgroundTransparency = 1
+		gui.Image = em.texture
+		image = gui
+	end
+	gui.AnchorPoint = Vector2.new(0.5, 0.5)
+	gui.ZIndex = self.Layer.ZIndex
+	gui.Size = UDim2.new()
+	gui.Parent = self.Layer
+	table.insert(self.Live, {
+		em = em,
+		gui = gui,
+		image = image,
+		pos = at,
+		vel = aim.LookVector * between(em.speed),
+		age = 0,
+		life = math.max(between(em.life), 0.05),
+		rot = between(em.rot),
+		spin = between(em.rotSpeed),
+		frame = math.random(0, (em.grid or 1) ^ 2 - 1),
+	})
+end
+
+function FxMirror:Step(dt: number)
+	local now = os.clock()
+	if now >= self.NextCheck then
+		self.NextCheck = now + 0.25
+		local shown = self:IsShown()
+		if not shown and self.Shown then
+			self:Clear()
+		end
+		self.Shown = shown
+	end
+	if not self.Shown then
+		return
+	end
+	for _, em in self.Emitters do
+		em.acc += em.rate * dt
+		while em.acc >= 1 do
+			em.acc -= 1
+			if #self.Live < FxMirror.MAX then
+				self:Spawn(em)
+			end
+		end
+	end
+	local rotated = self:Rotated()
+	local cam = self.Cam
+	local abs = self.Vp.AbsoluteSize
+	local short = math.max(math.min(abs.X, abs.Y), 1)
+	local tanH = math.tan(math.rad(cam.FieldOfView / 2))
+	local aspect = abs.X / math.max(abs.Y, 1)
+	local camCf = cam.CFrame
+	for i = #self.Live, 1, -1 do
+		local p = self.Live[i]
+		p.age += dt
+		if p.age >= p.life then
+			p.gui:Destroy()
+			table.remove(self.Live, i)
+		else
+			local em = p.em
+			p.vel = (p.vel + em.accel * dt) * math.exp(-em.drag * dt)
+			p.pos += p.vel * dt
+			p.rot += p.spin * dt
+			local t = p.age / p.life
+			local rel = camCf:PointToObjectSpace(p.pos)
+			local depth = -rel.Z
+			if depth <= 0.05 then
+				p.gui.Visible = false
+			else
+				local sx = 0.5 + rel.X / (depth * tanH * aspect) / 2
+				local sy = 0.5 - rel.Y / (depth * tanH) / 2
+				local raw = numAt(em.sizeSeq, t)
+				local px = if raw <= 0 then 0 else math.min(math.max(raw / (depth * tanH * 2) * abs.Y * FxMirror.SIZE_BOOST, abs.Y * FxMirror.MIN_PX), short * FxMirror.MAX_PX)
+				local reach = px * (if em.grid then 0.5 else SPIN_REACH)
+				local ex = FxMirror.EDGE + reach / math.max(abs.X, 1)
+				local ey = FxMirror.EDGE + reach / math.max(abs.Y, 1)
+				p.gui.Visible = sx > ex and sx < 1 - ex and sy > ey and sy < 1 - ey and not (em.grid and rotated)
+				p.gui.Position = UDim2.fromScale(sx, sy)
+				p.gui.Size = UDim2.fromScale(px / math.max(abs.X, 1), px / math.max(abs.Y, 1))
+				p.gui.Rotation = if em.grid then 0 else p.rot
+				p.image.ImageTransparency = math.clamp(numAt(em.alpha, t), 0, 1)
+				p.image.ImageColor3 = colorAt(em.color, t)
+				if em.grid then
+					local frames = em.grid * em.grid
+					local f
+					if em.flipMode == Enum.ParticleFlipbookMode.OneShot then
+						f = math.min(math.floor(t * frames), frames - 1)
+					elseif em.flipMode == Enum.ParticleFlipbookMode.Random then
+						f = p.frame
+					elseif em.flipMode == Enum.ParticleFlipbookMode.PingPong then
+						local k = math.floor(p.age * em.fps) % math.max(frames * 2 - 2, 1)
+						f = if k < frames then k else frames * 2 - 2 - k
+					else
+						f = math.floor(p.age * em.fps) % frames
+					end
+					p.image.Position = UDim2.fromScale(-(f % em.grid), -math.floor(f / em.grid))
+				end
+			end
+		end
+	end
+end
+
+function FxMirror.Start()
+	if FxMirror.Running then
+		return
+	end
+	FxMirror.Running = true
+	RunService.Heartbeat:Connect(function(dt)
+		local list = FxMirror.Active
+		for i = #list, 1, -1 do
+			local m = list[i]
+			if not m.Vp.Parent or not m.Layer.Parent then
+				m:Clear()
+				table.remove(list, i)
+			else
+				m:Step(math.min(dt, 0.1))
+			end
+		end
+	end)
+end
+
+function SkinCrateUI:RodPicture(parent: Instance, skinId: string?, props)
+	props = props or {}
+	local vp = Instance.new("ViewportFrame")
+	vp.Name = "Rod"
+	vp.BackgroundTransparency = 1
+	vp.Size = props.Size or UDim2.fromScale(1, 1)
+	vp.Position = props.Position or UDim2.new()
+	vp.AnchorPoint = props.AnchorPoint or Vector2.zero
+	vp.ZIndex = props.ZIndex or 1
+	vp.Ambient = C(200, 205, 220)
+	vp.LightColor = C(255, 255, 255)
+	vp.LightDirection = Vector3.new(-0.5, -1, -0.6)
+	local template = SkinStage.Shared:RodTemplate(props.Rod or self:EquippedRod())
+	if not template then
+		vp.Parent = parent
+		return vp
+	end
+	local model = template:Clone()
+	SkinStage.Shared:StripHanger(model)
+	model:PivotTo(CFrame.new())
+	local fx = nil
+	if skinId then
+		pcall(function()
+			vfx("RodSkinApplier").Apply(model, skinId, { previewMode = true, qualityLevel = 1 })
+		end)
+		if props.Fx ~= false then
+			fx = FxMirror.Capture(model)
+		end
+		for _, d in model:GetDescendants() do
+			if d:IsA("ParticleEmitter") or d:IsA("Beam") or d:IsA("Light") or d:IsA("Highlight") then
+				d:Destroy()
+			end
+		end
+	end
+	model.Parent = vp
+	local cf, size = model:GetBoundingBox()
+	local cam = Instance.new("Camera")
+	cam.FieldOfView = 30
+	local dist = (size.Magnitude / 2) / math.sin(math.rad(15)) * (props.Zoom or 0.62)
+	local dir = (props.Dir or Vector3.new(0.12, 0.08, 1)).Unit
+	cam.CFrame = CFrame.lookAt(cf.Position + dir * dist, cf.Position)
+	cam.Parent = vp
+	vp.CurrentCamera = cam
+	vp.Parent = parent
+	if fx and #fx > 0 then
+		FxMirror.new(vp, cam, fx)
+	end
+	if props.Spin then
+		table.insert(self.Pictures, { vp = vp, cam = cam, at = cf.Position, dist = dist, dir = dir, speed = math.rad(props.Spin) })
+	end
+	return vp
+end
+
+local AURA_SPOTS = { { 0.18, 0.22, 0.2 }, { 0.84, 0.3, 0.16 }, { 0.26, 0.8, 0.14 }, { 0.78, 0.76, 0.2 }, { 0.5, 0.08, 0.12 }, { 0.08, 0.52, 0.12 }, { 0.92, 0.55, 0.12 } }
+
+function SkinCrateUI:SkinAura(parent: Instance, skinId: string, props)
+	local skin = Skins.ById[skinId]
+	if not skin then
+		return
+	end
+	props = props or {}
+	local z = props.ZIndex or 1
+	local scale = props.GlowScale or 1
+	local tier = Skins.Tiers[skin.tier]
+	if props.Rays then
+		UIKit.rays(parent, { Size = UDim2.fromScale(scale * 1.1, scale * 1.1), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = skin.accent2, Transparency = 0.55, ZIndex = z - 1, Speed = 18 }).SizeConstraint = Enum.SizeConstraint.RelativeYY
+	end
+	local glow = UIKit.image(parent, "Glow", { Size = UDim2.fromScale(scale, scale), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = skin.accent, Transparency = 0.3, ZIndex = z - 1 })
+	glow.SizeConstraint = Enum.SizeConstraint.RelativeYY
+	local core = UIKit.image(parent, "Glow", { Size = UDim2.fromScale(scale * 0.55, scale * 0.55), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = C(255, 255, 255), Transparency = 0.55, ZIndex = z - 1 })
+	core.SizeConstraint = Enum.SizeConstraint.RelativeYY
+	local motes = {}
+	local moteCount = props.Motes or 6
+	local motePx = props.MotePx or 10
+	for i = 1, moteCount do
+		local img = UIKit.image(parent, "Glow", { Size = UDim2.fromOffset(motePx, motePx), AnchorPoint = MID, Color = if i % 3 == 0 then C(255, 255, 255) elseif i % 2 == 0 then skin.accent2 else skin.accent, Transparency = 1, ZIndex = z + 1 })
+		table.insert(motes, { img = img, x = 0.15 + 0.7 * ((i * 0.618) % 1), offset = i / moteCount, speed = 0.28 + (i % 3) * 0.07, size = motePx * (0.7 + (i % 3) * 0.3) })
+	end
+	table.insert(self.Auras, { glow = glow, core = core, motes = motes, skin = skin, rainbow = tier.rainbow == true, phase = #self.Auras * 0.9 })
+	local count = math.min(props.Sparkles or 3, #AURA_SPOTS)
+	local px = props.SparklePx or 14
+	for i = 1, count do
+		local spot = AURA_SPOTS[i]
+		UIKit.sparkle(parent, math.floor(px * (0.7 + spot[3] * 2)), { Position = UDim2.fromScale(spot[1], spot[2]), ZIndex = z + 1, Color = if i % 2 == 1 then skin.accent else C(255, 255, 255), Phase = i * 1.3 + #self.Auras })
+	end
+end
+
+function SkinCrateUI:TierBadge(parent: Instance, skin, props)
+	local tier = Skins.Tiers[skin.tier]
+	local badge = UIKit.frame(parent, { Name = "Tier", Size = props.Size or UDim2.fromOffset(150, 34), Position = props.Position or UDim2.new(), AnchorPoint = props.AnchorPoint, Color = tier.color, Color2 = tier.color2, GradientRotation = 0, Corner = 10, Stroke = 3, ZIndex = props.ZIndex or 1 })
+	UIKit.text(badge, { Name = "Label", Text = string.upper(skin.tier), TextSize = props.TextSize or 22, Stroke = 3, ZIndex = (props.ZIndex or 1) + 1 })
+	if tier.rainbow then
+		table.insert(self.Rainbows, badge:FindFirstChildOfClass("UIGradient"))
+	end
+	return badge
+end
+
+function SkinCrateUI:Price(option)
+	return self.Prices[option.id]
+end
+
+function SkinCrateUI:FetchPrice(option, changed)
+	if option.id <= 0 then return end
+	task.spawn(function()
+		for attempt = 1, 4 do
+			local ok, info = pcall(MarketplaceService.GetProductInfoAsync, MarketplaceService, option.id, Enum.InfoType.Product)
+			if ok and info then
+				if info.IsForSale ~= false and type(info.PriceInRobux) == "number" then
+					self.Prices[option.id] = info.PriceInRobux
+					changed()
+				end
+				return
+			end
+			task.wait(2 ^ attempt)
+		end
+	end)
+end
+
+local function routed(option)
+	return table.find(Products.DoubloonPacks, option)
+		or (Rules.Enabled("PirateSkins") and (table.find(Skins.Pirate.buy,option) or table.find(Skins.Crate.buy,option)))
+end
+
+function SkinCrateUI:Prompt(option, target)
+	local route = Remotes:FindFirstChild("ShopPrompt1219")
+	if not route or self.Player:GetAttribute("CratesAllowed") ~= true then return end
+	if (table.find(Skins.Pirate.buy,option) or table.find(Products.DoubloonPacks,option)) and not self:Price(option) then return end
+	local ok, started, reason = pcall(route.InvokeServer, route, option.id, target.UserId)
+	if not ok or not started then Toasts.Show("info", (ok and reason) or "Offer unavailable") end
+end
+
+function SkinCrateUI:GiftPack(pack)
+	if self.Open or self.Player:GetAttribute("CratesAllowed") ~= true or not self:Price(pack) then return end
+	self:HostOnly()
+	self:OpenGiftPicker(pack)
+	local picker = self.Root:FindFirstChild("GiftPicker")
+	if picker then
+		self.Gui.Enabled = true
+		picker.Destroying:Once(function()
+			if not self.Open and not self.Revealing then self.Gui.Enabled = false end
+		end)
+	end
+end
+
+function SkinCrateUI:Buy(option, notRandom: boolean?)
+	if not option or not option.id or option.id == 0 then
+		Toasts.Show("info", "Not on sale yet!")
+		return
+	end
+	if not notRandom and self.Player:GetAttribute("CratesAllowed") ~= true then
+		Toasts.Show("info", "Crates aren't available in your region")
+		return
+	end
+	local funnel = Remotes:FindFirstChild("ShopFunnel")
+	if funnel then
+		funnel:FireServer("prompt", option.id)
+	end
+	if routed(option) then
+		self:Prompt(option, self.Player)
+		return
+	end
+	pcall(function()
+		MarketplaceService:PromptProductPurchase(self.Player, option.id)
+	end)
+end
+
+function SkinCrateUI:EyeButton(parent: Instance, size: number, props)
+	local button = UIKit.button(parent, { Name = props.Name or "Preview", Text = "", Size = UDim2.fromOffset(size, size), Position = props.Position, AnchorPoint = props.AnchorPoint, Color = C(110, 200, 255), Color2 = C(40, 110, 235), Corner = math.floor(size * 0.22), Stroke = 5, ZIndex = props.ZIndex, OnClick = props.OnClick })
+	local z = (props.ZIndex or 1) + 2
+	local white = UIKit.frame(button, { Name = "Eye", Size = UDim2.fromOffset(size * 0.7, size * 0.44), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = C(255, 255, 255), Corner = math.floor(size * 0.22), Stroke = 4, StrokeColor = C(16, 20, 50), ZIndex = z })
+	local iris = UIKit.frame(white, { Name = "Iris", Size = UDim2.fromOffset(size * 0.32, size * 0.32), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = C(40, 120, 230), Corner = math.floor(size * 0.16), Stroke = 3, StrokeColor = C(16, 20, 50), ZIndex = z + 1 })
+	UIKit.frame(iris, { Name = "Pupil", Size = UDim2.fromScale(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = C(16, 20, 50), Corner = math.floor(size * 0.08), ZIndex = z + 2 })
+	UIKit.frame(iris, { Name = "Glint", Size = UDim2.fromScale(0.26, 0.26), Position = UDim2.fromScale(0.3, 0.28), AnchorPoint = MID, Color = C(255, 255, 255), Corner = math.floor(size * 0.05), ZIndex = z + 3 })
+	return button
+end
+
+function SkinCrateUI:OpenGiftPicker(option)
+	if not option or not option.id or option.id == 0 then
+		Toasts.Show("info", "Not on sale yet!")
+		return
+	end
+	local root = self.Root
+	local old = root:FindFirstChild("GiftPicker")
+	if old then
+		old:Destroy()
+	end
+	local shade = UIKit.frame(root, { Class = "TextButton", Name = "GiftPicker", Color = C(0, 0, 0), Transparency = 0.45, ZIndex = 60 })
+	shade.Text = ""
+	shade.AutoButtonColor = false
+	shade.Activated:Connect(function()
+		shade:Destroy()
+	end)
+	local panel = UIKit.frame(shade, { Class = "TextButton", Name = "Panel", Size = UDim2.fromOffset(760, 420), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = PANEL, Color2 = PANEL2, Corner = 22, Stroke = 6, ZIndex = 61 })
+	panel.Text = ""
+	panel.AutoButtonColor = false
+	UIKit.pop(panel, 1.08)
+	UIKit.image(panel, "Gift", { Size = UDim2.fromOffset(84, 84), Position = UDim2.fromOffset(56, 50), AnchorPoint = MID, ZIndex = 63, Rotation = -10 })
+	local crate = if table.find(Skins.Pirate.buy, option) then Skins.Pirate else Skins.Crate
+	local name = string.upper(option.name or crate.name) .. (if (option.count or 1) > 1 then " x" .. option.count else "")
+	local title = UIKit.text(panel, { Name = "Title", Text = "GIFT " .. name, TextSize = 36, Size = UDim2.new(1, -200, 0, 46), Position = UDim2.fromOffset(108, 24), XAlign = LEFT, Stroke = 4, ZIndex = 63 })
+	UIKit.gradient(title, C(255, 250, 200), C(255, 200, 70))
+	UIKit.button(panel, { Name = "Close", Text = "X", Size = UDim2.fromOffset(54, 54), Position = UDim2.new(1, -14, 0, 14), AnchorPoint = Vector2.new(1, 0), Color = C(255, 96, 96), Color2 = K.RedDark, Corner = 14, Stroke = 4, ZIndex = 64, OnClick = function()
+		shade:Destroy()
+	end })
+	local others = {}
+	for _, p in Players:GetPlayers() do
+		if p ~= self.Player then
+			table.insert(others, p)
+		end
+	end
+	if #others == 0 then
+		local empty = UIKit.text(panel, { Name = "Empty", Text = "Nobody else is in this server right now.\nInvite a friend to send them a gift!", TextSize = 28, Size = UDim2.new(1, -60, 0, 160), Position = UDim2.fromOffset(30, 140), Color = C(190, 210, 240), Stroke = 3, ZIndex = 63 })
+		empty.TextWrapped = true
+		return
+	end
+	local list = Instance.new("ScrollingFrame")
+	list.Name = "List"
+	list.BackgroundTransparency = 1
+	list.BorderSizePixel = 0
+	list.Size = UDim2.new(1, -40, 1, -110)
+	list.Position = UDim2.fromOffset(20, 94)
+	list.ScrollBarThickness = 6
+	list.ZIndex = 62
+	list.CanvasSize = UDim2.fromOffset(0, #others * 84 + 4)
+	list.Parent = panel
+	for i, p in others do
+		local row = UIKit.frame(list, { Name = p.Name, Size = UDim2.new(1, -12, 0, 76), Position = UDim2.fromOffset(2, (i - 1) * 84 + 2), Color = C(46, 62, 130), Color2 = C(30, 40, 92), Corner = 14, Stroke = 3, ZIndex = 63 })
+		local face = Instance.new("ImageLabel")
+		face.Name = "Face"
+		face.BackgroundColor3 = C(16, 20, 48)
+		face.Size = UDim2.fromOffset(60, 60)
+		face.Position = UDim2.fromOffset(8, 8)
+		face.Image = "rbxthumb://type=AvatarHeadShot&id=" .. p.UserId .. "&w=150&h=150"
+		face.ZIndex = 64
+		UIKit.corner(face, 30)
+		face.Parent = row
+		UIKit.text(row, { Name = "Name", Text = p.DisplayName, TextSize = 26, Size = UDim2.new(1, -230, 1, 0), Position = UDim2.fromOffset(80, 0), XAlign = LEFT, Stroke = 3, ZIndex = 64 })
+		UIKit.button(row, { Name = "Pick", Text = ROBUX .. " " .. (self:Price(option) or option.robux), Size = UDim2.fromOffset(140, 56), Position = UDim2.new(1, -10, 0.5, 0), AnchorPoint = Vector2.new(1, 0.5), Color = C(255, 120, 200), Color2 = C(180, 50, 220), Corner = 14, Stroke = 4, ZIndex = 64, OnClick = function()
+			shade:Destroy()
+			self:SendGift(p, option)
+		end })
+	end
+end
+
+function SkinCrateUI:SendGift(target: Player, option)
+	if routed(option) then self:Prompt(option, target) return end
+	if target.Parent ~= Players then
+		Toasts.Show("info", "They left the server")
+		return
+	end
+	task.spawn(function()
+		local ok, started, message = pcall(function()
+			return Remotes.StartGift:InvokeServer(target.UserId, option.id)
+		end)
+		if not ok or not started then
+			Toasts.Show("error", if ok and type(message) == "string" then message else "Couldn't start the gift. Try again")
+			return
+		end
+		pcall(function()
+			MarketplaceService:PromptProductPurchase(self.Player, option.id)
+		end)
+	end)
+end
+
+function SkinCrateUI:Equip(id: string?)
+	local remote = Remotes:FindFirstChild("SkinAction")
+	if not remote then
+		return
+	end
+	task.spawn(function()
+		local ok, done, why = pcall(function()
+			return remote:InvokeServer(if id and id ~= "" then "equip" else "unequip", id)
+		end)
+		if ok and done then
+			UIKit.sound("Equip")
+			if id and id ~= "" then
+				local skin = Skins.ById[id]
+				Toasts.Show("gold", (skin and skin.name or "Skin") .. " equipped!  +" .. Skins.LuckOf(id) .. "% Luck")
+			end
+		elseif ok and why then
+			Toasts.Show("error", why)
+		end
+	end)
+end
+
+local LOCKER_W, LOCKER_H = 690, 760
+local STATS_W = 440
+local GRID_W, GRID_H = 206, 172
+local LOCKER_MARGIN = 44
+local LOCKER_TABS = {
+	{ id = "all", label = "All" },
+	{ id = "owned", label = "Owned" },
+	{ id = "crate", label = "Crate" },
+	{ id = "mission", label = "Missions" },
+	{ id = "bundle", label = "Bundles" },
+}
+
+function SkinCrateUI:Pill(parent: Instance, name: string, props)
+	local h = props.Height or 58
+	local z = props.ZIndex or 6
+	local pill = UIKit.frame(parent, { Name = name, Size = UDim2.fromOffset(0, h), Color = props.Color or C(20, 24, 58), Color2 = props.Color2 or C(12, 14, 38), Corner = math.floor(h / 2), Stroke = 4, StrokeColor = props.StrokeColor, ZIndex = z })
+	pill.AutomaticSize = Enum.AutomaticSize.X
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, props.PadLeft or 22)
+	pad.PaddingRight = UDim.new(0, 22)
+	pad.Parent = pill
+	local list = Instance.new("UIListLayout")
+	list.FillDirection = Enum.FillDirection.Horizontal
+	list.VerticalAlignment = Enum.VerticalAlignment.Center
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 10)
+	list.Parent = pill
+	local label = UIKit.text(pill, { Name = "Label", Text = "", TextSize = props.TextSize or 28, Size = UDim2.new(0, 0, 1, 0), XAlign = LEFT, Stroke = 3, ZIndex = z + 1 })
+	label.AutomaticSize = Enum.AutomaticSize.X
+	label.RichText = true
+	label.TextScaled = false
+	label.LayoutOrder = 2
+	return pill, label
+end
+
+function SkinCrateUI:BuildLocker(root: Instance)
+	local header = UIKit.frame(root, { Name = "LockerHeader", Size = UDim2.fromOffset(1400, 96), Transparency = 1, ZIndex = 5 })
+	local headerScale = Instance.new("UIScale")
+	headerScale.Name = "Fit"
+	headerScale.Parent = header
+	local list = Instance.new("UIListLayout")
+	list.FillDirection = Enum.FillDirection.Horizontal
+	list.VerticalAlignment = Enum.VerticalAlignment.Center
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 24)
+	list.Parent = header
+	local icon = UIKit.image(header, "FishIcon", { Size = UDim2.fromOffset(92, 92), ZIndex = 6, Rotation = -8 })
+	icon.LayoutOrder = 1
+	local title = UIKit.text(header, { Name = "Title", Text = "ROD SKINS", TextSize = 80, Size = UDim2.fromOffset(0, 92), XAlign = LEFT, Stroke = 7, StrokeColor = C(30, 16, 70), ZIndex = 6 })
+	title.AutomaticSize = Enum.AutomaticSize.X
+	title.TextScaled = false
+	title.LayoutOrder = 2
+	UIKit.gradient(title, C(255, 255, 255), C(170, 210, 255))
+	local collected, collectedLabel = self:Pill(header, "Collected", {})
+	collected.LayoutOrder = 3
+	local equipped, equippedLabel = self:Pill(header, "EquippedPill", { Color = C(20, 70, 60), Color2 = C(10, 40, 36), StrokeColor = C(90, 255, 180), PadLeft = 14 })
+	equipped.LayoutOrder = 4
+	local tick = UIKit.frame(equipped, { Name = "Tick", Size = UDim2.fromOffset(36, 36), Color = C(110, 230, 80), Corner = 18, Stroke = 3, ZIndex = 7 })
+	tick.LayoutOrder = 1
+	UIKit.text(tick, { Name = "Mark", Text = utf8.char(0x2713), TextSize = 24, Stroke = 2, ZIndex = 8 })
+	self.LockerHeader = header
+	self.CollectedLabel = collectedLabel
+	self.EquippedPill = equipped
+	self.EquippedTick = tick
+	self.EquippedLabel = equippedLabel
+
+	local panel = UIKit.frame(root, { Name = "Locker", Size = UDim2.fromOffset(LOCKER_W, LOCKER_H), AnchorPoint = Vector2.new(1, 0), Color = PANEL, Color2 = PANEL2, Corner = 24, Stroke = 6, ZIndex = 3 })
+	local panelScale = Instance.new("UIScale")
+	panelScale.Name = "Fit"
+	panelScale.Parent = panel
+	self.LockerPanel = panel
+	self.LockerTabs = {}
+	local tabW = math.floor((LOCKER_W - 28 - 4 * 8) / #LOCKER_TABS)
+	for i, tab in LOCKER_TABS do
+		local b, label = UIKit.button(panel, { Name = "Tab_" .. tab.id, Text = tab.label, Size = UDim2.fromOffset(tabW, 58), Position = UDim2.fromOffset(14 + (i - 1) * (tabW + 8), 18), Color = C(70, 60, 170), Color2 = C(44, 36, 120), Corner = 16, Stroke = 4, TextStroke = 3, ZIndex = 5, OnClick = function()
+			self:SetFilter(tab.id)
+		end })
+		label.TextScaled = true
+		local cap = Instance.new("UITextSizeConstraint")
+		cap.MaxTextSize = 27
+		cap.Parent = label
+		label.Size = UDim2.new(1, -16, 1, -16)
+		label.Position = UDim2.fromOffset(8, 6)
+		self.LockerTabs[tab.id] = { button = b, label = label, tab = tab }
+	end
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Name = "Grid"
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.Size = UDim2.fromOffset(LOCKER_W - 20, LOCKER_H - 92 - 106)
+	scroll.Position = UDim2.fromOffset(10, 92)
+	scroll.ScrollingDirection = Enum.ScrollingDirection.Y
+	scroll.ScrollBarThickness = 6
+	scroll.ScrollBarImageColor3 = C(150, 160, 230)
+	scroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+	scroll.CanvasSize = UDim2.new()
+	scroll.ZIndex = 4
+	scroll.Parent = panel
+	local grid = Instance.new("UIGridLayout")
+	grid.CellSize = UDim2.fromOffset(GRID_W, GRID_H)
+	grid.CellPadding = UDim2.fromOffset(14, 14)
+	grid.SortOrder = Enum.SortOrder.LayoutOrder
+	grid.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	grid.Parent = scroll
+	local pad = Instance.new("UIPadding")
+	pad.PaddingTop = UDim.new(0, 6)
+	pad.PaddingBottom = UDim.new(0, 6)
+	pad.PaddingRight = UDim.new(0, 6)
+	pad.Parent = scroll
+	self.LockerGrid = scroll
+	self.GridCards = {}
+	for _, skin in Skins.All do
+		self:BuildGridCard(scroll, skin)
+	end
+	local more = UIKit.button(panel, { Name = "GetMore", Text = "      GET MORE SKINS", Size = UDim2.new(1, -32, 0, 76), Position = UDim2.new(0, 16, 1, -16), AnchorPoint = Vector2.new(0, 1), Color = C(170, 110, 255), Color2 = C(100, 50, 210), Corner = 18, Stroke = 5, TextStroke = 4, ZIndex = 5, OnClick = function()
+		self:SetMode("crate")
+	end })
+	local moreLabel = more:FindFirstChild("Label")
+	if moreLabel then
+		moreLabel.Text = "GET MORE SKINS"
+	end
+	UIKit.image(more, "Sparkle", { Size = UDim2.fromOffset(54, 54), Position = UDim2.new(0.5, -244, 0.5, 0), AnchorPoint = MID, ZIndex = 7, Color = C(255, 240, 150) })
+	UIKit.gleam(more, { Corner = 18, ZIndex = 5, Period = 3.2, Strength = 0.5 })
+	self.LockerMore = more
+
+	local preview, previewLabel = self:Pill(root, "Previewing", { Height = 56, TextSize = 28, Color = C(16, 22, 58), Color2 = C(10, 12, 34), StrokeColor = C(90, 130, 230), ZIndex = 5 })
+	preview.AnchorPoint = Vector2.new(0.5, 1)
+	self.Previewing = preview
+	self.PreviewingLabel = previewLabel
+	self.Filter = "all"
+end
+
+function SkinCrateUI:BuildGridCard(parent: Instance, skin)
+	local tier = Skins.Tiers[skin.tier]
+	local card = UIKit.frame(parent, { Class = "TextButton", Name = skin.id, Color = tier.color:Lerp(C(28, 24, 70), 0.62), Color2 = C(22, 18, 54), Corner = 18, ZIndex = 5 })
+	card.Text = ""
+	card.AutoButtonColor = false
+	card.LayoutOrder = skin.order
+	local stroke = UIKit.stroke(card, 4)
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	local accent = UIKit.frame(card, { Name = "Accent", Size = UDim2.new(1, -28, 0, 6), Position = UDim2.fromOffset(14, 0), Color = tier.color, Color2 = tier.color2, GradientRotation = 0, Corner = 3, ZIndex = 7 })
+	if tier.rainbow then
+		table.insert(self.Rainbows, accent:FindFirstChildOfClass("UIGradient"))
+	end
+	local shade = UIKit.frame(card, { Name = "Shade", Size = UDim2.new(1, -16, 0, 96), Position = UDim2.fromOffset(8, 12), Color = tier.color, Color2 = C(10, 12, 30), Transparency = 0.55, Corner = 12, ZIndex = 5 })
+	shade.ClipsDescendants = true
+	self:RodPicture(shade, skin.id, { ZIndex = 6, Zoom = 0.6, Fx = false })
+	local name = UIKit.text(card, { Name = "SkinName", Text = skin.name, TextSize = 26, Size = UDim2.new(1, -14, 0, 30), Position = UDim2.fromOffset(7, 112), Stroke = 3, ZIndex = 6 })
+	name.TextScaled = true
+	local nameCap = Instance.new("UITextSizeConstraint")
+	nameCap.MaxTextSize = 26
+	nameCap.Parent = name
+	UIKit.text(card, { Name = "Luck", Text = "+" .. skin.luck .. "% Luck", TextSize = 24, Size = UDim2.new(1, -14, 0, 28), Position = UDim2.fromOffset(7, 142), Color = C(130, 255, 110), StrokeColor = C(16, 60, 20), Stroke = 3, ZIndex = 6 })
+	local lock = UIKit.frame(card, { Name = "Lock", Size = UDim2.fromOffset(38, 38), Position = UDim2.new(1, -12, 0, 18), AnchorPoint = Vector2.new(1, 0), Color = C(20, 22, 48), Transparency = 0.1, Corner = 19, Stroke = 3, ZIndex = 8 })
+	UIKit.image(lock, "Lock", { Size = UDim2.fromOffset(24, 24), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, ZIndex = 9, Color = C(220, 225, 245) })
+	local count = UIKit.frame(card, { Name = "Count", Size = UDim2.fromOffset(46, 30), Position = UDim2.new(1, -12, 0, 18), AnchorPoint = Vector2.new(1, 0), Color = C(20, 24, 50), Corner = 10, Stroke = 3, ZIndex = 8 })
+	local countLabel = UIKit.text(count, { Name = "Label", Text = "", TextSize = 18, Stroke = 2, ZIndex = 9 })
+	local tag = UIKit.frame(card, { Name = "EquippedTag", Size = UDim2.fromOffset(110, 28), Position = UDim2.fromOffset(12, 18), Color = C(120, 240, 90), Color2 = C(40, 170, 50), Corner = 9, Stroke = 3, ZIndex = 8 })
+	UIKit.text(tag, { Name = "Label", Text = "EQUIPPED", TextSize = 18, Stroke = 2, ZIndex = 9 })
+	UIKit.bindPress(card, function()
+		self:Select(skin.id)
+	end)
+	self.GridCards[skin.id] = { frame = card, stroke = stroke, lock = lock, count = count, countLabel = countLabel, tag = tag, skin = skin }
+end
+
+function SkinCrateUI:FilterMatch(skin, filter: string): boolean
+	if filter == "owned" then
+		return self:Owned(skin.id) > 0
+	elseif filter == "all" then
+		return true
+	end
+	return skin.source == filter
+end
+
+function SkinCrateUI:SetFilter(filter: string)
+	if self.Filter ~= filter then
+		UIKit.sound("Click")
+	end
+	self.Filter = filter
+	self:RefreshLocker()
+	if self.LockerGrid then
+		self.LockerGrid.CanvasPosition = Vector2.zero
+	end
+end
+
+function SkinCrateUI:RefreshLocker()
+	if not self.GridCards then
+		return
+	end
+	local equipped = self:Equipped()
+	local counts = { all = 0, owned = 0, crate = 0, mission = 0, bundle = 0 }
+	local collected = 0
+	for _, skin in Skins.All do
+		local n = self:Owned(skin.id)
+		counts.all += 1
+		counts[skin.source] = (counts[skin.source] or 0) + 1
+		if n > 0 then
+			counts.owned += 1
+			collected += 1
+		end
+	end
+	for id, c in self.GridCards do
+		local n = self:Owned(id)
+		c.frame.Visible = self:FilterMatch(c.skin, self.Filter or "all")
+		c.lock.Visible = n == 0
+		c.count.Visible = n > 1
+		c.countLabel.Text = "x" .. n
+		c.tag.Visible = equipped == id
+		if self.Selected == id then
+			c.stroke.Color = C(255, 255, 255)
+			c.stroke.Thickness = 6
+		elseif equipped == id then
+			c.stroke.Color = C(110, 255, 150)
+			c.stroke.Thickness = 5
+		else
+			c.stroke.Color = K.Outline
+			c.stroke.Thickness = 4
+		end
+	end
+	for id, t in self.LockerTabs do
+		local on = (self.Filter or "all") == id
+		t.label.Text = if id == "all" then t.tab.label .. " (" .. counts.all .. ")" else t.tab.label .. " " .. (counts[id] or 0)
+		UIKit.setButtonColor(t.button, if on then C(255, 222, 80) else C(70, 60, 170), if on then C(240, 150, 20) else C(44, 36, 120))
+	end
+	self.CollectedLabel.Text = ('Collected <font color="#FFD54A">%d/%d</font>'):format(collected, counts.all)
+	local eq = Skins.ById[equipped]
+	self.EquippedTick.Visible = eq ~= nil
+	self.EquippedLabel.Text = if eq then ('Equipped %s <font color="#8CFF78">+%d%%</font>'):format(eq.name, eq.luck) else "No skin equipped"
+	local sel = self.Selected and Skins.ById[self.Selected]
+	self.PreviewingLabel.Text = if sel then ('Previewing <font color="#FFE27A">%s</font>'):format(sel.name) else ""
+end
+
+function SkinCrateUI:MissionFor(skinId: string)
+	local Missions = require(Shared.Data.Missions)
+	for _, c in Missions.Categories do
+		for t, tier in c.tiers do
+			for _, r in tier.rewards do
+				if r.kind == "skin" and r.id == skinId then
+					local rec = DataClient.Get("Missions")
+					local e = type(rec) == "table" and rec[c.id] or nil
+					local at = if type(e) == "table" then math.clamp(tonumber(e.tier) or 1, 1, t) else 1
+					local n = if type(e) == "table" then tonumber(e.n) or 0 else 0
+					local laps = if type(e) == "table" then tonumber(e.laps) or 0 else 0
+					local done = if laps > 0 then t else at - 1
+					local goal = c.tiers[at] and c.tiers[at].goal or 1
+					local frac = if laps > 0 then 1 else math.clamp((done + math.clamp(n / math.max(goal, 1), 0, 1)) / t, 0, 1)
+					return { done = done, total = t, frac = frac, name = c.name }
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function SkinCrateUI:LayoutLocker(w: number, h: number, y0: number)
+	local top = y0 + 128
+	local f = math.clamp(math.min((h - top - 40) / LOCKER_H, (w - LOCKER_MARGIN * 2 - 320) / (STATS_W + LOCKER_W)) * 0.85, 0.4, 0.85)
+	top += math.max(0, (h - top - 40 - LOCKER_H * f) / 2)
+	local fs = self.Gui:FindFirstChild("FitScale")
+	local scale = if fs and fs.Scale > 0 then fs.Scale else 1
+	local topbar = game:GetService("GuiService").TopbarInset
+	self.LockerHeader.Position = UDim2.fromOffset(LOCKER_MARGIN - 6, topbar.Max.Y / scale + 4)
+	self.LockerHeader.Fit.Scale = math.clamp((w - 180) / 1400, 0.5, 1)
+	self.Stats.Size = UDim2.fromOffset(STATS_W, LOCKER_H)
+	self.Stats.Position = UDim2.fromOffset(LOCKER_MARGIN, top)
+	self.Stats.Fit.Scale = f
+	self.LockerPanel.Position = UDim2.new(1, -LOCKER_MARGIN, 0, top)
+	self.LockerPanel.Fit.Scale = f
+	local leftEdge = LOCKER_MARGIN + STATS_W * f
+	local rightEdge = w - LOCKER_MARGIN - LOCKER_W * f
+	local gx = (leftEdge + rightEdge) / 2
+	self.Previewing.Position = UDim2.fromOffset(gx, h - 40)
+	local fit = self.Previewing:FindFirstChild("Fit") or Instance.new("UIScale")
+	fit.Name = "Fit"
+	fit.Scale = math.clamp(f * 1.1, 0.6, 1)
+	fit.Parent = self.Previewing
+	SkinStage.Shared.ShiftX = -(gx - w / 2) / (h / 2) * 23 * math.tan(math.rad(20))
+end
+
+function SkinCrateUI:Build()
+	local gui = UIKit.screenGui("SkinLocker", 26)
+	gui.Enabled = false
+	self.Gui = gui
+	self.Rainbows = {}
+	local root = UIKit.frame(gui, { Name = "Root", Transparency = 1 })
+	self.Root = root
+	local vignette = UIKit.image(root, "Glow", { Size = UDim2.fromScale(1.6, 1.6), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = C(0, 0, 0), Transparency = 1 })
+	vignette.ScaleType = Enum.ScaleType.Stretch
+
+	local title = UIKit.text(root, { Name = "Title", Text = "PRISMATIC CRATE", TextSize = 84, Size = UDim2.fromOffset(900, 92), AnchorPoint = Vector2.new(0.5, 0), Stroke = 7, StrokeColor = C(30, 16, 70), ZIndex = 5 })
+	UIKit.gradient(title, C(255, 255, 255), C(170, 210, 255))
+	self.Title = title
+	local timer = UIKit.frame(root, { Name = "Timer", Size = UDim2.fromOffset(440, 62), AnchorPoint = Vector2.new(0.5, 0), Color = C(16, 20, 48), Transparency = 0.1, Corner = 14, Stroke = 4, ZIndex = 5 })
+	self.TimerLabel = UIKit.text(timer, { Name = "Label", Text = "", TextSize = 32, Size = UDim2.new(1, -16, 1, 0), Position = UDim2.fromOffset(8, 0), Color = C(200, 230, 255), Stroke = 3, ZIndex = 6 })
+	self.Timer = timer
+
+	local close = UIKit.button(root, { Name = "Close", Text = "X", Size = UDim2.fromOffset(92, 92), AnchorPoint = Vector2.new(1, 0), Color = C(255, 96, 96), Color2 = K.RedDark, Corner = 46, Stroke = 5, TextStroke = 4, ZIndex = 8, OnClick = function()
+		if not self.Revealing then
+			self:Hide()
+		end
+	end })
+	self.CloseButton = close
+
+	self:BuildStats(root)
+	self:BuildBuy(root)
+	self:BuildTray(root)
+	self:BuildReveal(root)
+
+	local cam = workspace.CurrentCamera
+	cam:GetPropertyChangedSignal("ViewportSize"):Connect(function()
+		self:Layout()
+	end)
+	self:Layout()
+end
+
+function SkinCrateUI:DesignSize(): (number, number, number)
+	local fs = self.Gui:FindFirstChild("FitScale")
+	local s = if fs and fs.Scale > 0 then fs.Scale else 1
+	local v = workspace.CurrentCamera.ViewportSize
+	return v.X / s, v.Y / s, UIKit.topInset() / s
+end
+
+function SkinCrateUI:Layout()
+	if not self.Gui then
+		return
+	end
+	local w, h, top = self:DesignSize()
+	local y0 = top + 10
+	if self.Mode == "locker" and self.LockerHeader then
+		self.CloseButton.Position = UDim2.new(1, -30, 0, y0)
+		self:LayoutLocker(w, h, y0)
+		return
+	end
+	if self.Mode ~= "locker" then
+		SkinStage.Shared.ShiftX = 0
+	end
+	self.Title.Position = UDim2.new(0.5, 0, 0, y0)
+	self.Title.TextSize = if w < 1500 then 66 else 84
+	self.Timer.Position = UDim2.new(0.5, 0, 0, y0 + 96)
+	self.CloseButton.Position = UDim2.new(1, -30, 0, y0)
+	local trayH = CARD_H + 30
+	local bottom = h - trayH - 34
+	local panelTop = y0 + 174
+	local panelH = math.clamp(bottom - panelTop, 300, 540)
+	local panelY = panelTop + math.max(0, (bottom - panelTop - panelH) / 2)
+	local scaleIn = math.clamp(panelH / 540, 0.55, 1)
+	self.Stats.Size = UDim2.fromOffset(400, 540)
+	self.Stats.Position = UDim2.fromOffset(36, panelY)
+	self.BuyPanel.Size = UDim2.fromOffset(390, 540)
+	self.BuyPanel.Position = UDim2.new(1, -36, 0, panelY)
+	for _, panel in { self.Stats, self.BuyPanel } do
+		local s = panel:FindFirstChild("Fit") or Instance.new("UIScale")
+		s.Name = "Fit"
+		s.Scale = scaleIn
+		s.Parent = panel
+	end
+	self.StatsInner:FindFirstChildOfClass("UIScale").Scale = 1
+	self.BuyInner:FindFirstChildOfClass("UIScale").Scale = 1
+	local count = #self:TraySkins()
+	local need = count * (CARD_W + CARD_GAP) - CARD_GAP + 24
+	self.Tray.Size = UDim2.fromOffset(math.min(need, w - 72), trayH)
+	self.Tray.Position = UDim2.new(0.5, 0, 1, -22)
+	self.TrayScroll.CanvasSize = UDim2.fromOffset(need, 0)
+end
+
+function SkinCrateUI:BuildStats(root: Instance)
+	local panel = UIKit.frame(root, { Name = "Stats", Color = PANEL, Color2 = PANEL2, Corner = 22, Stroke = 6, ZIndex = 3 })
+	panel.ClipsDescendants = false
+	self.Stats = panel
+	local inner = UIKit.frame(panel, { Name = "Inner", Transparency = 1, ZIndex = 3 })
+	local s = Instance.new("UIScale")
+	s.Parent = inner
+	self.StatsInner = inner
+	local stripe = UIKit.frame(inner, { Name = "Header", Size = UDim2.new(1, -24, 0, 58), Position = UDim2.fromOffset(12, 12), Color = C(46, 62, 130), Corner = 14, ZIndex = 4 })
+	self.StatTier = UIKit.frame(stripe, { Name = "TierHolder", Size = UDim2.fromOffset(150, 34), Position = UDim2.new(0, 12, 0.5, 0), AnchorPoint = Vector2.new(0, 0.5), Transparency = 1, ZIndex = 5 })
+	self.StatOwned = UIKit.text(stripe, { Name = "Owned", Text = "", TextSize = 24, Size = UDim2.new(1, -180, 1, 0), Position = UDim2.fromOffset(168, 0), XAlign = RIGHT, Color = C(200, 220, 255), Stroke = 3, ZIndex = 5 })
+	self.StatName = UIKit.text(inner, { Name = "SkinName", Text = "", TextSize = 46, Size = UDim2.new(1, -36, 0, 56), Position = UDim2.fromOffset(18, 82), XAlign = LEFT, Stroke = 6, ZIndex = 4 })
+	self.StatName.TextScaled = true
+	local cap = Instance.new("UITextSizeConstraint")
+	cap.MaxTextSize = 46
+	cap.Parent = self.StatName
+	local luck = UIKit.frame(inner, { Name = "Luck", Size = UDim2.new(1, -36, 0, 136), Position = UDim2.fromOffset(18, 148), Color = C(16, 22, 54), Corner = 16, Stroke = 4, ZIndex = 4 })
+	UIKit.clover(luck, 78, { Position = UDim2.new(0, 56, 0.5, 0), AnchorPoint = MID, ZIndex = 5 })
+	self.StatLuck = UIKit.text(luck, { Name = "Value", Text = "", TextSize = 54, Size = UDim2.new(1, -110, 0, 60), Position = UDim2.fromOffset(100, 10), XAlign = LEFT, Color = C(130, 255, 120), StrokeColor = C(16, 70, 20), Stroke = 5, ZIndex = 5 })
+	UIKit.text(luck, { Name = "Caption", Text = "LUCK ON EVERY CAST", TextSize = 20, Size = UDim2.new(1, -110, 0, 26), Position = UDim2.fromOffset(102, 68), XAlign = LEFT, Color = C(190, 210, 240), Stroke = 3, ZIndex = 5 })
+	self.StatCompare = UIKit.text(luck, { Name = "Compare", Text = "", TextSize = 21, Size = UDim2.new(1, -24, 0, 28), Position = UDim2.fromOffset(14, 100), XAlign = LEFT, Stroke = 3, ZIndex = 5 })
+	self.StatCompare.RichText = true
+	self.StatCompare.TextScaled = true
+	local compareCap = Instance.new("UITextSizeConstraint")
+	compareCap.MaxTextSize = 21
+	compareCap.Parent = self.StatCompare
+	local function row(y: number, label: string)
+		local r = UIKit.frame(inner, { Name = label, Size = UDim2.new(1, -36, 0, 52), Position = UDim2.fromOffset(18, y), Color = C(38, 52, 112), Corner = 12, ZIndex = 4 })
+		UIKit.text(r, { Name = "Key", Text = label, TextSize = 24, Size = UDim2.new(0.5, -12, 1, 0), Position = UDim2.fromOffset(14, 0), XAlign = LEFT, Color = C(170, 190, 230), Stroke = 3, ZIndex = 5 })
+		return UIKit.text(r, { Name = "Value", Text = "", TextSize = 26, Size = UDim2.new(0.5, -14, 1, 0), Position = UDim2.new(0.5, 0, 0, 0), XAlign = RIGHT, Stroke = 3, ZIndex = 5 })
+	end
+	self.StatSource = row(296, "Source")
+	self.StatTrade = row(356, "Tradable")
+	local progress = UIKit.frame(inner, { Name = "Progress", Size = UDim2.new(1, -36, 0, 84), Position = UDim2.fromOffset(18, 356), Color = C(38, 52, 112), Corner = 12, ZIndex = 4 })
+	UIKit.text(progress, { Name = "Key", Text = "Mission progress", TextSize = 24, Size = UDim2.new(0.7, -12, 0, 40), Position = UDim2.fromOffset(14, 2), XAlign = LEFT, Color = C(170, 190, 230), Stroke = 3, ZIndex = 5 })
+	self.StatProgress = UIKit.text(progress, { Name = "Value", Text = "", TextSize = 26, Size = UDim2.new(0.3, -14, 0, 40), Position = UDim2.new(0.7, 0, 0, 2), XAlign = RIGHT, Color = K.Gold, Stroke = 3, ZIndex = 5 })
+	local track = UIKit.frame(progress, { Name = "Track", Size = UDim2.new(1, -28, 0, 22), Position = UDim2.fromOffset(14, 48), Color = C(14, 18, 44), Corner = 11, Stroke = 3, ZIndex = 5 })
+	self.StatProgressFill = UIKit.frame(track, { Name = "Fill", Size = UDim2.fromScale(0, 1), Color = C(255, 226, 90), Color2 = C(240, 160, 20), Corner = 11, ZIndex = 6 })
+	self.StatProgressRow = progress
+	local how = UIKit.frame(inner, { Name = "HowTo", Size = UDim2.new(1, -36, 0, 150), Position = UDim2.fromOffset(18, 420), Color = C(16, 22, 54), Corner = 16, Stroke = 4, ZIndex = 4 })
+	UIKit.text(how, { Name = "Head", Text = "HOW TO GET", TextSize = 24, Size = UDim2.new(1, -28, 0, 34), Position = UDim2.fromOffset(14, 10), XAlign = LEFT, Color = K.Gold, Stroke = 3, ZIndex = 5 })
+	self.HowText = UIKit.text(how, { Name = "Body", Text = "", TextSize = 24, Size = UDim2.new(1, -28, 1, -54), Position = UDim2.fromOffset(14, 46), XAlign = LEFT, Color = C(215, 228, 255), Stroke = 3, ZIndex = 5 })
+	self.HowText.TextWrapped = true
+	self.HowText.RichText = true
+	self.HowText.TextYAlignment = Enum.TextYAlignment.Top
+	self.HowBox = how
+	local equip, equipLabel = UIKit.button(inner, { Name = "Equip", Text = "EQUIP", Size = UDim2.new(1, -36, 0, 64), Position = UDim2.new(0, 18, 1, -16), AnchorPoint = Vector2.new(0, 1), Color = K.Green, Color2 = K.GreenDark, Corner = 14, Stroke = 5, TextStroke = 4, ZIndex = 5, OnClick = function()
+		self:PressEquip()
+	end })
+	self.EquipButton, self.EquipLabel = equip, equipLabel
+end
+
+function SkinCrateUI:PressEquip()
+	local skin = self.Selected and Skins.ById[self.Selected]
+	if not skin then
+		return
+	end
+	if self:Owned(skin.id) <= 0 then
+		if skin.source == "crate" then
+			self:Buy(Skins.Crate.buy[1])
+		elseif skin.source == "mission" then
+			self:OpenMissions()
+		else
+			Toasts.Show("info", "Get it in the Winter Bundle in the shop!")
+		end
+		return
+	end
+	if self:Equipped() == skin.id then
+		self:Equip("")
+	else
+		self:Equip(skin.id)
+	end
+end
+
+function SkinCrateUI:BuildBuy(root: Instance)
+	local panel = UIKit.frame(root, { Name = "Buy", AnchorPoint = Vector2.new(1, 0), Color = PANEL, Color2 = PANEL2, Corner = 22, Stroke = 6, ZIndex = 3 })
+	self.BuyPanel = panel
+	local inner = UIKit.frame(panel, { Name = "Inner", Transparency = 1, ZIndex = 3 })
+	local s = Instance.new("UIScale")
+	s.Parent = inner
+	self.BuyInner = inner
+	local head = UIKit.text(inner, { Name = "Head", Text = "OPEN CRATES", TextSize = 36, Size = UDim2.new(1, -24, 0, 50), Position = UDim2.fromOffset(12, 12), Stroke = 5, ZIndex = 4 })
+	UIKit.gradient(head, C(255, 250, 200), C(255, 200, 70))
+	self.BuyHead = head
+	self.BuyRows = {}
+	for i, option in Skins.Crate.buy do
+		local y = 70 + (i - 1) * 96
+		local r = UIKit.frame(inner, { Name = "Option" .. i, Size = UDim2.new(1, -28, 0, 84), Position = UDim2.fromOffset(14, y), Color = C(40, 54, 116), Corner = 14, Stroke = if option.best then 4 else 0, StrokeColor = C(255, 210, 70), ZIndex = 4 })
+		UIKit.text(r, { Name = "Count", Text = "x" .. option.count, TextSize = 44, Size = UDim2.fromOffset(100, 84), Position = UDim2.fromOffset(10, 0), Stroke = 5, ZIndex = 5 })
+		if option.best then
+			local tag = UIKit.frame(r, { Name = "Best", Size = UDim2.fromOffset(132, 28), Position = UDim2.new(0, 12, 0, -14), Color = C(255, 90, 160), Color2 = C(200, 40, 120), GradientRotation = 0, Corner = 8, Stroke = 3, ZIndex = 6 })
+			UIKit.text(tag, { Name = "Label", Text = "BEST VALUE", TextSize = 18, Stroke = 2, ZIndex = 7 })
+			tag.Rotation = -3
+		end
+		local gift = UIKit.button(r, { Name = "Gift", Text = "", Size = UDim2.fromOffset(62, 62), Position = UDim2.new(1, -10, 0.5, 0), AnchorPoint = Vector2.new(1, 0.5), Color = C(255, 120, 200), Color2 = C(180, 50, 220), Corner = 12, Stroke = 5, ZIndex = 5, OnClick = function()
+			self:OpenGiftPicker(option)
+		end })
+		UIKit.image(gift, "Gift", { Size = UDim2.fromOffset(48, 48), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, ZIndex = 7, Rotation = -8 })
+		local b = UIKit.button(r, { Name = "Buy", Text = ROBUX .. " " .. option.robux, Size = UDim2.new(1, -196, 0, 62), Position = UDim2.new(1, -82, 0.5, 0), AnchorPoint = Vector2.new(1, 0.5), Color = C(150, 250, 70), Color2 = C(40, 190, 30), Corner = 12, Stroke = 5, TextStroke = 4, ZIndex = 5, OnClick = function()
+			self:Buy(option)
+		end })
+		UIKit.gleam(b, { Corner = 12, ZIndex = 5, Period = 2.4 + i * 0.4, Strength = 0.6 })
+		table.insert(self.BuyRows, r)
+	end
+	local missions = UIKit.button(inner, { Name = "Missions", Text = "      FREE SKINS", Size = UDim2.new(1, -28, 0, 64), Position = UDim2.new(0, 14, 1, -16), AnchorPoint = Vector2.new(0, 1), Color = C(255, 214, 70), Color2 = C(240, 140, 20), Corner = 14, Stroke = 5, TextStroke = 4, ZIndex = 5, OnClick = function()
+		self:OpenMissions()
+	end })
+	UIKit.image(missions, "Trophy", { Size = UDim2.fromOffset(58, 58), Position = UDim2.new(0, 34, 0.5, -2), AnchorPoint = MID, ZIndex = 7, Rotation = -8 })
+	local missionsLabel = missions:FindFirstChild("Label")
+	if missionsLabel then
+		missionsLabel.Text = "FREE SKINS"
+		missionsLabel.Position = UDim2.fromOffset(68, 4)
+		missionsLabel.Size = UDim2.new(1, -78, 1, -14)
+	end
+	UIKit.gleam(missions, { Corner = 14, ZIndex = 5, Period = 3.2, Strength = 0.5 })
+	self.MissionsButton = missions
+	local note = UIKit.text(inner, { Name = "Note", Text = "Every skin is tradable", TextSize = 20, Size = UDim2.new(1, -28, 0, 26), Position = UDim2.new(0, 14, 1, -88), AnchorPoint = Vector2.new(0, 1), Color = C(170, 190, 230), Stroke = 3, ZIndex = 4 })
+	self.BuyNote = note
+	self.LockerInfo = UIKit.text(inner, { Name = "LockerInfo", Text = "", TextSize = 26, Size = UDim2.new(1, -40, 0, 200), Position = UDim2.fromOffset(20, 76), Color = C(220, 232, 255), Stroke = 3, ZIndex = 4 })
+	self.LockerInfo.TextWrapped = true
+	self.LockerInfo.RichText = true
+	local more = UIKit.button(inner, { Name = "GetMore", Text = "GET MORE SKINS", Size = UDim2.new(1, -28, 0, 64), Position = UDim2.new(0, 14, 1, -96), AnchorPoint = Vector2.new(0, 1), Color = C(170, 110, 255), Color2 = C(100, 50, 210), Corner = 14, Stroke = 5, TextStroke = 4, ZIndex = 5, OnClick = function()
+		self:SetMode("crate")
+	end })
+	self.GetMore = more
+end
+
+function SkinCrateUI:TraySkins()
+	if self.Mode == "locker" then
+		return Skins.All
+	end
+	return Skins.List
+end
+
+function SkinCrateUI:BuildTray(root: Instance)
+	local tray = UIKit.frame(root, { Name = "Tray", AnchorPoint = Vector2.new(0.5, 1), Color = C(14, 18, 44), Transparency = 0.25, Corner = 20, Stroke = 5, ZIndex = 3 })
+	self.Tray = tray
+	local scroll = Instance.new("ScrollingFrame")
+	scroll.Name = "Cards"
+	scroll.BackgroundTransparency = 1
+	scroll.BorderSizePixel = 0
+	scroll.Size = UDim2.new(1, -12, 1, 0)
+	scroll.Position = UDim2.fromOffset(6, 0)
+	scroll.ScrollingDirection = Enum.ScrollingDirection.X
+	scroll.ScrollBarThickness = 6
+	scroll.ScrollBarImageColor3 = K.Grey
+	scroll.ZIndex = 4
+	scroll.Parent = tray
+	self.TrayScroll = scroll
+	local list = Instance.new("UIListLayout")
+	list.FillDirection = Enum.FillDirection.Horizontal
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, CARD_GAP)
+	list.VerticalAlignment = Enum.VerticalAlignment.Center
+	list.Parent = scroll
+	local pad = Instance.new("UIPadding")
+	pad.PaddingLeft = UDim.new(0, 6)
+	pad.PaddingRight = UDim.new(0, 6)
+	pad.Parent = scroll
+	for _, skin in Skins.All do
+		self:BuildCard(scroll, skin)
+	end
+end
+
+function SkinCrateUI:BuildCard(parent: Instance, skin)
+	local tier = Skins.Tiers[skin.tier]
+	local card = UIKit.frame(parent, { Class = "TextButton", Name = skin.id, Size = UDim2.fromOffset(CARD_W, CARD_H), Color = tier.color, Color2 = tier.color2, Corner = 16, ZIndex = 5 })
+	card.Text = ""
+	card.AutoButtonColor = false
+	card.LayoutOrder = skin.order
+	local stroke = UIKit.stroke(card, 4)
+	stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+	if tier.rainbow then
+		table.insert(self.Rainbows, card:FindFirstChildOfClass("UIGradient"))
+	end
+	local shade = UIKit.frame(card, { Name = "Shade", Size = UDim2.new(1, -10, 0, 108), Position = UDim2.fromOffset(5, 5), Color = C(10, 12, 30), Transparency = 0.55, Corner = 12, ZIndex = 5 })
+	self:RodPicture(shade, skin.id, { ZIndex = 6, Zoom = 0.62, Fx = false })
+	UIKit.text(card, { Name = "SkinName", Text = skin.name, TextSize = 22, Size = UDim2.new(1, -10, 0, 26), Position = UDim2.fromOffset(5, 116), Stroke = 3, ZIndex = 6 }).TextScaled = true
+	UIKit.text(card, { Name = "Luck", Text = "+" .. skin.luck .. "% Luck", TextSize = 22, Size = UDim2.new(1, -10, 0, 24), Position = UDim2.fromOffset(5, 142), Color = C(150, 255, 130), StrokeColor = C(16, 60, 20), Stroke = 3, ZIndex = 6 })
+	local foot = UIKit.text(card, { Name = "Source", Text = self:SourceText(skin), TextSize = 18, Size = UDim2.new(1, -10, 0, 22), Position = UDim2.fromOffset(5, 168), Color = C(255, 240, 200), Stroke = 3, ZIndex = 6 })
+	local count = UIKit.frame(card, { Name = "Count", Size = UDim2.fromOffset(46, 28), Position = UDim2.new(1, -6, 0, 8), AnchorPoint = Vector2.new(1, 0), Color = C(20, 24, 50), Corner = 10, Stroke = 3, ZIndex = 8 })
+	local countLabel = UIKit.text(count, { Name = "Label", Text = "", TextSize = 18, Stroke = 2, ZIndex = 9 })
+	local check = UIKit.frame(card, { Name = "Equipped", Size = UDim2.fromOffset(34, 34), Position = UDim2.fromOffset(8, 8), Color = C(110, 230, 80), Corner = 17, Stroke = 3, ZIndex = 8 })
+	UIKit.text(check, { Name = "Mark", Text = utf8.char(0x2713), TextSize = 22, Stroke = 2, ZIndex = 9 })
+	local lock = UIKit.frame(card, { Name = "Lock", Size = UDim2.fromOffset(92, 26), Position = UDim2.fromOffset(8, 8), Color = C(20, 24, 50), Transparency = 0.15, Corner = 10, Stroke = 3, ZIndex = 8 })
+	UIKit.text(lock, { Name = "Label", Text = "NOT OWNED", TextSize = 14, Color = C(255, 220, 120), Stroke = 2, ZIndex = 9 })
+	lock.Visible = false
+	UIKit.bindPress(card, function()
+		self:Select(skin.id)
+	end)
+	self.Cards[skin.id] = { frame = card, stroke = stroke, count = count, countLabel = countLabel, check = check, lock = lock, foot = foot }
+end
+
+function SkinCrateUI:BuildReveal(root: Instance)
+	local layer = UIKit.frame(root, { Name = "Reveal", Transparency = 1, ZIndex = 20 })
+	layer.Visible = false
+	self.RevealLayer = layer
+	self.Juice = Juice.new(layer, 40)
+	local banner = UIKit.frame(layer, { Name = "Banner", Size = UDim2.fromOffset(980, 210), Position = UDim2.new(0.5, 0, 0, 78), AnchorPoint = Vector2.new(0.5, 0), Transparency = 1, ZIndex = 21 })
+	self.RevealBanner = banner
+	self.RevealRays = UIKit.rays(banner, { Size = UDim2.fromOffset(640, 640), Position = UDim2.new(0.5, 0, 0, 96), AnchorPoint = MID, Transparency = 0.55, ZIndex = 21, Speed = 22 })
+	local glow = UIKit.image(banner, "Glow", { Size = UDim2.fromOffset(820, 220), Position = UDim2.new(0.5, 0, 0, 96), AnchorPoint = MID, Transparency = 0.25, ZIndex = 22 })
+	glow.ScaleType = Enum.ScaleType.Stretch
+	self.RevealGlow = glow
+	self.RevealTier = UIKit.frame(banner, { Name = "TierHolder", Size = UDim2.fromOffset(250, 46), Position = UDim2.new(0.5, 0, 0, 0), AnchorPoint = Vector2.new(0.5, 0), Transparency = 1, ZIndex = 24 })
+	self.RevealName = UIKit.text(banner, { Name = "SkinName", Text = "", TextSize = 86, Size = UDim2.new(1, 0, 0, 92), Position = UDim2.fromOffset(0, 48), Stroke = 9, ZIndex = 25 })
+	local luck = UIKit.frame(banner, { Name = "LuckPill", Size = UDim2.fromOffset(290, 54), Position = UDim2.new(0.5, 0, 0, 144), AnchorPoint = Vector2.new(0.5, 0), Color = C(150, 255, 110), Color2 = C(40, 170, 50), Corner = 18, Stroke = 5, ZIndex = 24 })
+	UIKit.dress(luck, 18, K.White, 24)
+	UIKit.clover(luck, 50, { Position = UDim2.new(0, 34, 0.5, 0), AnchorPoint = MID, ZIndex = 26, Rotation = -12 })
+	self.RevealLuckPill = luck
+	self.RevealLuck = UIKit.text(luck, { Name = "Luck", Text = "", TextSize = 36, Size = UDim2.new(1, -70, 1, -8), Position = UDim2.fromOffset(62, 4), Stroke = 4, StrokeColor = C(16, 70, 20), ZIndex = 26 })
+	self.RevealNew = UIKit.frame(layer, { Name = "New", Size = UDim2.fromOffset(150, 56), Position = UDim2.new(0.5, 400, 0, 108), AnchorPoint = MID, Color = C(255, 120, 60), Color2 = C(230, 40, 60), Corner = 14, Stroke = 5, ZIndex = 27 })
+	self.RevealNew.Rotation = 10
+	UIKit.text(self.RevealNew, { Name = "Label", Text = "NEW!", TextSize = 38, Stroke = 4, ZIndex = 28 })
+	self.RevealStamp = UIKit.text(layer, { Name = "Stamp", Text = "", TextSize = 64, Size = UDim2.fromOffset(700, 74), Position = UDim2.new(0.5, 0, 0, 40), AnchorPoint = MID, Stroke = 8, ZIndex = 29 })
+	self.RevealStampGrad = UIKit.gradient(self.RevealStamp, C(255, 255, 200), C(255, 170, 40))
+	self.RevealTap = UIKit.text(layer, { Name = "Tap", Text = "", TextSize = 30, Size = UDim2.fromOffset(900, 36), Position = UDim2.new(0.5, 0, 1, -56), AnchorPoint = Vector2.new(0.5, 1), Stroke = 4, ZIndex = 22 })
+	self.RevealCount = UIKit.frame(layer, { Name = "Count", Size = UDim2.fromOffset(150, 52), Position = UDim2.new(1, -40, 0, 96), AnchorPoint = Vector2.new(1, 0), Color = C(30, 36, 90), Color2 = C(14, 16, 44), Corner = 16, Stroke = 4, ZIndex = 22 })
+	self.RevealCountLabel = UIKit.text(self.RevealCount, { Name = "Label", Text = "", TextSize = 30, Stroke = 3, ZIndex = 23 })
+
+	local summary = UIKit.frame(layer, { Name = "Summary", Size = UDim2.fromOffset(1000, 392), Position = UDim2.new(0.5, 0, 1, -26), AnchorPoint = Vector2.new(0.5, 1), Transparency = 1, ZIndex = 24 })
+	summary.Visible = false
+	self.Summary = summary
+	UIKit.frame(summary, { Name = "Shadow", Size = UDim2.fromScale(1, 1), Position = UDim2.fromOffset(0, 9), Color = C(0, 0, 0), Transparency = 0.45, Corner = 28, ZIndex = 24 })
+	local body = UIKit.frame(summary, { Name = "Body", Size = UDim2.fromScale(1, 1), Color = C(46, 58, 140), Color2 = C(16, 18, 52), Corner = 28, Stroke = 6, ZIndex = 24 })
+	UIKit.dress(body, 28, K.White, 24)
+	local ribbon = UIKit.frame(summary, { Name = "Ribbon", Size = UDim2.fromOffset(520, 66), Position = UDim2.new(0.5, 0, 0, -28), AnchorPoint = Vector2.new(0.5, 0), Color = C(255, 214, 80), Color2 = C(240, 120, 30), Corner = 18, Stroke = 6, ZIndex = 26 })
+	UIKit.dress(ribbon, 18, K.White, 26)
+	self.SummaryRibbon = ribbon
+	self.SummaryTitle = UIKit.text(ribbon, { Name = "Title", Text = "YOU GOT", TextSize = 40, Size = UDim2.new(1, -24, 1, -10), Position = UDim2.fromOffset(12, 4), Stroke = 5, StrokeColor = C(90, 40, 0), ZIndex = 27 })
+	for _, side in { -1, 1 } do
+		UIKit.sparkle(ribbon, 44, { Position = UDim2.new(0.5, side * 290, 0.5, -6), ZIndex = 27 })
+	end
+	local row = UIKit.frame(summary, { Name = "Row", Size = UDim2.new(1, -40, 0, 204), Position = UDim2.fromOffset(20, 66), Transparency = 1, ZIndex = 25 })
+	local list = Instance.new("UIListLayout")
+	list.FillDirection = Enum.FillDirection.Horizontal
+	list.HorizontalAlignment = Enum.HorizontalAlignment.Center
+	list.VerticalAlignment = Enum.VerticalAlignment.Center
+	list.SortOrder = Enum.SortOrder.LayoutOrder
+	list.Padding = UDim.new(0, 16)
+	list.Parent = row
+	self.SummaryRow = row
+	self.SummaryCash = UIKit.text(summary, { Name = "Cash", Text = "", TextSize = 30, Size = UDim2.new(1, -40, 0, 30), Position = UDim2.fromOffset(20, 272), Color = K.Cash, StrokeColor = K.CashStroke, Stroke = 4, ZIndex = 25 })
+	local equip, equipLabel = UIKit.button(summary, { Name = "Equip", Text = "EQUIP BEST", Size = UDim2.fromOffset(330, 68), Position = UDim2.new(0.5, -10, 1, -16), AnchorPoint = Vector2.new(1, 1), Color = C(150, 250, 70), Color2 = C(40, 190, 30), Corner = 16, Stroke = 5, TextStroke = 4, ZIndex = 25, OnClick = function()
+		if self.SummaryBest then
+			self:Equip(self.SummaryBest)
+		end
+		self:FinishReveal()
+	end })
+	UIKit.gleam(equip, { Corner = 16, ZIndex = 25, Period = 2.2, Strength = 0.7 })
+	self.SummaryEquip, self.SummaryEquipLabel = equip, equipLabel
+	local done = UIKit.button(summary, { Name = "Done", Text = "CONTINUE", Size = UDim2.fromOffset(300, 68), Position = UDim2.new(0.5, 10, 1, -16), AnchorPoint = Vector2.new(0, 1), Color = K.Blue, Color2 = K.BlueDark, Corner = 16, Stroke = 5, TextStroke = 4, ZIndex = 25, OnClick = function()
+		self:FinishReveal()
+	end })
+	UIKit.gleam(done, { Corner = 16, ZIndex = 25, Period = 3, Strength = 0.5 })
+	UserInputService.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch or input.KeyCode == Enum.KeyCode.ButtonA or input.KeyCode == Enum.KeyCode.Space then
+			self.Tapped = true
+		elseif input.KeyCode == Enum.KeyCode.ButtonB and self.Open and not self.Revealing and not RodSkinsUI.Shared.IsOpen and not self.CrateUI.IsOpen then
+			self:Hide()
+		end
+	end)
+end
+
+function SkinCrateUI:LockerPick(id: string?): string
+	if id and Skins.ById[id] then
+		return id
+	end
+	if self.Selected and Skins.ById[self.Selected] then
+		return self.Selected
+	end
+	local eq = self:Equipped()
+	if eq ~= "" and Skins.ById[eq] then
+		return eq
+	end
+	return Skins.All[1].id
+end
+
+function SkinCrateUI:HostOnly()
+	if not self.Gui then
+		self:Build()
+	end
+	for _, p in { self.Stats, self.BuyPanel, self.Tray, self.Title, self.Timer, self.CloseButton } do
+		p.Visible = false
+	end
+	self.Root.Visible = true
+	self.RevealLayer.Visible = false
+	self.Gui.Enabled = false
+end
+
+function SkinCrateUI:StageBrowse()
+	local stage = SkinStage.Shared
+	if stage.Active then
+		stage:Shot("browse", 0.35)
+	else
+		stage:Open("browse")
+	end
+end
+
+function SkinCrateUI:OpenLocker(): boolean
+	self.CrateUI:Close(true)
+	if self.Gui then
+		self:HostOnly()
+	end
+	self:StageBrowse()
+	self.Selected = self:LockerPick()
+	if RodSkinsUI.Shared:Open(self, self.Selected) then 
+		return true
+	end
+	warn("[SkinCrateUI] Rod Skins Locker unavailable")
+	self:Hide(true)
+	return false
+end
+
+function SkinCrateUI:OpenCrate(): boolean
+	if self.Player:GetAttribute("CratesAllowed") ~= true or not Skins.Available(self.CrateUI.Crate, workspace:GetServerTimeNow()) then
+		self:Hide(true)
+		return false
+	end
+	RodSkinsUI.Shared:Close(true)
+	self:HostOnly()
+	SkinStage.Shared.ShiftX = 0 -- character stands dead-centre between the crate panels
+	self:StageBrowse()
+	self.CrateUI:Open(self, self.PreviewId or self:LockerPick())
+	self.PreviewId = nil
+	if self.CrateUI.IsOpen then
+		return true
+	end
+	warn("[SkinCrateUI] Prismatic Crate screen unavailable")
+	self:Hide(true)
+	return false
+end
+
+function SkinCrateUI:SetMode(mode: string)
+	self.Mode = if mode == "locker" then "locker" else "crate"
+	if self.Revealing then
+		return 
+	end
+	if self.Mode == "locker" then
+		self:OpenLocker()
+	else
+		self:OpenCrate()
+	end
+end
+
+function SkinCrateUI:Refresh()
+	if self.Open and self.Mode == "locker" then
+		RodSkinsUI.Shared:Refresh()
+		return
+	end
+	if self.Open and self.CrateUI.IsOpen then
+		self.CrateUI:Refresh()
+		return
+	end
+	if not self.Gui then
+		return
+	end
+	local equipped = self:Equipped()
+	local total = 0
+	for id, c in self.Cards do
+		local n = self:Owned(id)
+		total += n
+		c.count.Visible = n > 0
+		c.countLabel.Text = "x" .. n
+		c.check.Visible = equipped == id
+		c.lock.Visible = self.Mode == "locker" and n == 0
+		c.stroke.Color = if self.Selected == id then C(255, 255, 255) elseif equipped == id then C(140, 255, 110) else K.Outline
+		c.stroke.Thickness = if self.Selected == id then 6 else 4
+	end
+	local eqSkin = Skins.ById[equipped]
+	self:RefreshLocker()
+	self.LockerInfo.Text = if eqSkin
+		then ('Equipped:\n<font color="#FFE27A">%s</font>\n\n<font color="#8CFF78">+%d%% Luck</font> on every cast\n\nYou own <b>%d</b> skin%s'):format(eqSkin.name, eqSkin.luck, total, if total == 1 then "" else "s")
+		else ("No skin equipped\n\nYou own <b>%d</b> skin%s\n\nPick one below to equip it!"):format(total, if total == 1 then "" else "s")
+	self:ShowStats()
+end
+
+function SkinCrateUI:ShowStats()
+	local skin = self.Selected and Skins.ById[self.Selected]
+	if not skin then
+		return
+	end
+	self.StatTier:ClearAllChildren()
+	self:TierBadge(self.StatTier, skin, { Size = UDim2.fromOffset(150, 34), ZIndex = 6 })
+	local n = self:Owned(skin.id)
+	self.StatOwned.Text = if n > 0 then "Owned x" .. n else "Not owned"
+	self.StatName.Text = skin.name
+	self.StatLuck.Text = "+" .. skin.luck .. "%"
+	self.StatSource.Text = if skin.source == "crate" then skin.chance .. "%" elseif skin.source == "mission" then "Missions" elseif skin.source == "advent" then "Advent" else "Winter Bundle"
+	local equippedId = self:Equipped()
+	local eq = Skins.ById[equippedId]
+	if equippedId == skin.id then
+		self.StatCompare.Text = '<font color="#8CFF78">' .. utf8.char(0x2713) .. ' Currently equipped</font>'
+	elseif eq then
+		local diff = skin.luck - eq.luck
+		self.StatCompare.Text = if diff > 0 then ('<font color="#8CFF78">%s %d%% more than %s</font>'):format(utf8.char(0x25B2), diff, eq.name)
+			elseif diff < 0 then ('<font color="#FF6B6B">%s %d%% less than %s</font>'):format(utf8.char(0x25BC), -diff, eq.name)
+			else ('<font color="#C8D6F0">Same luck as %s</font>'):format(eq.name)
+	else
+		self.StatCompare.Text = '<font color="#C8D6F0">No skin equipped yet</font>'
+	end
+	local mission = if skin.source == "mission" and self:Owned(skin.id) == 0 then self:MissionFor(skin.id) else nil
+	self.StatProgressRow.Visible = mission ~= nil
+	if mission then
+		self.StatProgress.Text = mission.done .. " / " .. mission.total
+		self.StatProgressFill.Size = UDim2.fromScale(math.max(mission.frac, 0.04), 1)
+	end
+	self.StatTrade.Parent.Position = UDim2.fromOffset(18, if mission then 452 else 356)
+	self.HowBox.Visible = self.Mode == "locker"
+	self.HowBox.Position = UDim2.fromOffset(18, if mission then 528 else 432)
+	self.HowText.Text = if self:Owned(skin.id) > 0 then ('You own <font color="#8CFF78">x%d</font>. Tap <b>EQUIP</b> to use it on every cast!'):format(self:Owned(skin.id))
+		elseif skin.source == "crate" then ('Open the <font color="#FFD54A">Prismatic Crate</font> for a <font color="#8CFF78">%s%%</font> chance to get it.'):format(tostring(skin.chance))
+		elseif skin.source == "mission" then 'Finish every tier of its <font color="#FFD54A">Missions</font> track to unlock it for free!'
+		elseif skin.source == "advent" then 'Open its door in the <font color="#FFD54A">Advent Calendar</font>!'
+		else 'Get it in the <font color="#FFD54A">Winter Skin Bundle</font> in the shop. Limited stock!'
+	self.StatTrade.Text = "Yes"
+	self.StatTrade.TextColor3 = C(140, 255, 120)
+	local equipped = self:Equipped() == skin.id
+	if n > 0 then
+		self.EquipLabel.Text = if equipped then "UNEQUIP" else "EQUIP"
+		UIKit.setButtonColor(self.EquipButton, if equipped then K.GreyDark else K.Green, if equipped then C(64, 66, 80) else K.GreenDark)
+	elseif skin.source == "crate" then
+		self.EquipLabel.Text = "OPEN CRATE"
+		UIKit.setButtonColor(self.EquipButton, C(150, 250, 70), C(40, 190, 30))
+	elseif skin.source == "mission" then
+		self.EquipLabel.Text = "VIEW MISSIONS"
+		UIKit.setButtonColor(self.EquipButton, K.Gold, K.GoldDark)
+	else
+		self.EquipLabel.Text = "IN THE SHOP"
+		UIKit.setButtonColor(self.EquipButton, K.Blue, K.BlueDark)
+	end
+end
+
+function SkinCrateUI:Select(id: string, quiet: boolean?)
+	if not Skins.ById[id] then
+		return
+	end
+	local changed = self.Selected ~= id
+	self.Selected = id
+	if self.Open and self.Mode == "locker" then
+		RodSkinsUI.Shared:Select(id, quiet)
+		return
+	end
+	if self.Open and self.CrateUI.IsOpen then
+		self.CrateUI:Select(id, quiet) --  puts the skin on the 3D stage
+		return
+	end
+	if changed and not quiet then
+		UIKit.sound("Click")
+		local c = self.Cards[id]
+		if c then
+			UIKit.pop(c.frame, 0.6)
+		end
+	end
+	SkinStage.Shared:SetSkin(id, self:EquippedRod())
+	self:Refresh()
+end
+
+function SkinCrateUI:OpenMissions()
+	local ok, MissionsUI = pcall(require, script.Parent.MissionsUI)
+	if ok and MissionsUI.Shared then
+		local prevMode = self.Mode
+		local prevReturnTo = self.ReturnTo
+		local prevSelected = self.Selected
+		self.ReturnTo = nil
+		self:Hide(true)
+		MissionsUI.Shared:Show(function()
+			if not self.Open and not self.Revealing then
+				self.Selected = prevSelected
+				self:Show(prevMode, prevReturnTo)
+			end
+		end)
+	end
+end
+
+function SkinCrateUI:Browse(crate, id, returnTo)
+	if self.Player:GetAttribute("CratesAllowed") ~= true or not Skins.Available(crate,workspace:GetServerTimeNow()) then return end
+	local nextUI = if crate == Skins.Pirate then self.PirateUI else PrismaticCrateUI.Shared
+	if self.CrateUI ~= nextUI then self.CrateUI:Close(true) end
+	self.CrateUI, self.PreviewId = nextUI, id
+	self:Show("crate",returnTo)
+end
+
+function SkinCrateUI:Show(mode: string?, returnTo: string?)
+	local m = if mode == "locker" then "locker" else "crate"
+	if self.Revealing then
+		self.ReturnMode = m -- reveal owns the screen;  returns here when it finishes
+		return
+	end
+	self.ReturnTo = returnTo
+	UIKit.closeAllWindows()
+	self.Open = true
+	self.Mode = m
+	HUD.SetMode("cutscene")
+	local ok = if m == "locker" then self:OpenLocker() else self:OpenCrate()
+	if ok then
+		UIKit.sound("Open")
+	end
+end
+
+function SkinCrateUI:Hide(instant: boolean?)
+	if not self.Open then
+		return
+	end
+	self.Open = false
+	RodSkinsUI.Shared:Close(instant)
+	self.CrateUI:Close(instant)
+	if self.Gui then
+		self.Gui.Enabled = false
+	end
+	SkinStage.Shared.ShiftX = 0
+	SkinStage.Shared:Close()
+	HUD.SetMode("normal")
+	UIKit.sound("Close")
+	local back = self.ReturnTo and UIKit.Windows[self.ReturnTo]
+	self.ReturnTo = nil
+	if back then
+		back.Open()
+	end
+end
+
+function SkinCrateUI:StartLoop()
+	if self.Loop then
+		return
+	end
+	self.Loop = RunService.Heartbeat:Connect(function()
+		if not self.Open then
+			return
+		end
+		local now = workspace:GetServerTimeNow()
+		local left = Skins.SecondsLeft(Skins.Crate.endsAt, now)
+		self.TimerLabel.Text = "Leaves In: " .. Skins.Countdown(left, true)
+		local t = os.clock()
+		for _, g in self.Rainbows do
+			if g.Parent then
+				g.Color = ColorSequence.new(Color3.fromHSV((t * 0.3) % 1, 0.65, 1), Color3.fromHSV((t * 0.3 + 0.35) % 1, 0.75, 1))
+			end
+		end
+		for _, p in self.Pictures do
+			if p.vp.Parent and p.vp.Visible then
+				local a = t * p.speed
+				local dir = CFrame.Angles(0, a, 0):VectorToWorldSpace(p.dir)
+				p.cam.CFrame = CFrame.lookAt(p.at + dir * p.dist, p.at)
+			end
+		end
+	end)
+end
+
+function SkinCrateUI:CloseForRaid()
+	if not self.Open and not self.Revealing then return end
+	if self.Showing then self:Defer(self.Showing) end
+	self.Showing = nil
+	self.RollGeneration = (self.RollGeneration or 0) + 1
+	self.ReturnMode, self.ReturnTo = nil, nil
+	self.Revealing, self.RevealRainbow = false, false
+	if self.RollHandle then
+		local handle = self.RollHandle
+		self.RollHandle = nil
+		pcall(function() handle:Stop() end)
+	end
+	if self.Summary then self.Summary.Visible = false end
+	if self.RevealLayer then self.RevealLayer.Visible = false end
+	if self.RevealBanner then self.RevealBanner.Visible = false end
+	self:Hide(true)
+end
+
+function SkinCrateUI:Defer(info)
+	local held = self.Deferred
+	if held and held ~= info then
+		local results = table.clone(held.results)
+		table.move(info.results, 1, #info.results, #results + 1, results)
+		info = {
+			source = if held.source == info.source then info.source else "crate",
+			results = results,
+			cash = if held.cash or info.cash then (held.cash or 0) + (info.cash or 0) else nil,
+		}
+	end
+	self.Deferred = info
+end
+
+function SkinCrateUI:AfterRaid()
+	local info = self.Deferred
+	if not info or Players.LocalPlayer:GetAttribute("InPirateRaid") then return end
+	self.Deferred = nil
+	task.spawn(function()
+		local ok, err = pcall(self.Reveal, self, info)
+		if not ok then
+			warn("[SkinCrateUI] " .. tostring(err))
+			self.Revealing = false
+			self:Hide()
+		end
+	end)
+end
+
+function SkinCrateUI:Wait(seconds: number)
+	local generation = self.RollGeneration
+	self.Tapped = false
+	local start = os.clock()
+	while os.clock() - start < seconds do
+		if generation ~= self.RollGeneration then return true end
+		if self.Tapped and os.clock() - start > 0.35 then
+			return true
+		end
+		task.wait()
+	end
+	return false
+end
+
+function SkinCrateUI:Reveal(info)
+	if type(info) ~= "table" or type(info.results) ~= "table" or #info.results == 0 then
+		return
+	end
+	if Players.LocalPlayer:GetAttribute("InPirateRaid") then
+		self:Defer(info)
+		return
+	end
+	local generation = self.RollGeneration
+	if self.Revealing then
+		return
+	end
+	if not self.Gui then
+		self:Build()
+	end
+	self.Revealing = true
+	self.Showing = info
+	local wasOpen = self.Open
+	self.ReturnMode = if wasOpen then self.Mode else nil
+	RodSkinsUI.Shared:Close(true)
+	self.CrateUI:Close(true)
+	SkinStage.Shared.ShiftX = 0
+	UIKit.closeAllWindows()
+	self.Open = true
+	self.Gui.Enabled = true
+	task.defer(function() 
+		if self.Revealing and self.Gui then
+			self.Gui.Enabled = true
+		end
+	end)
+	HUD.SetMode("cutscene")
+	SkinStage.Shared:Open("reveal")
+	self:StartLoop()
+	for _, p in { self.Stats, self.BuyPanel, self.Tray, self.Timer, self.CloseButton, self.Title } do
+		p.Visible = false
+	end
+	self.RevealLayer.Visible = true
+	self.Summary.Visible = false
+	local results = info.results
+	local best, bestTier = nil, 0
+	for i, r in results do
+		local skin = Skins.ById[r.id]
+		if skin then
+			local tier = Skins.Tiers[skin.tier]
+			if tier.order > bestTier then
+				best, bestTier = skin.id, tier.order
+			end
+			self.RevealBanner.Visible = false
+			self.RevealNew.Visible = false
+			self.RevealStamp.Visible = false
+			self.RevealTap.Text = ""
+			self.RevealCount.Visible = #results > 1
+			self.RevealCountLabel.Text = i .. " / " .. #results
+			local handle = SkinStage.Shared:Reveal(skin.id, self:EquippedRod())
+			self.RollHandle = handle
+			local skipped = self:Wait(2.3)
+			if generation ~= self.RollGeneration then return end
+			if skipped and handle then
+				pcall(function()
+					handle:Stop()
+				end)
+			end
+			self:ShowSkin(skin, r.isNew == true)
+			if not skipped and handle then
+				pcall(function()
+					handle:Wait()
+				end)
+			end
+			if generation ~= self.RollGeneration then return end
+			self.RollHandle = nil
+			self.RevealTap.Text = if i < #results then "tap for the next one" else "tap to continue"
+			UIKit.pop(self.RevealTap, 1.2)
+			self:Wait(6)
+			if generation ~= self.RollGeneration then return end
+		end
+	end
+	self.RevealRainbow = false
+	self.RevealBanner.Visible = false
+	self.RevealNew.Visible = false
+	self.RevealStamp.Visible = false
+	self.RevealTap.Text = ""
+	self.RevealCount.Visible = false
+	self:ShowSummary(info, best)
+end
+
+function SkinCrateUI:ShowSkin(skin, isNew: boolean)
+	local tier = Skins.Tiers[skin.tier]
+	local juice = self.Juice
+	self.RevealTier:ClearAllChildren()
+	local badge = self:TierBadge(self.RevealTier, skin, { Size = UDim2.fromOffset(250, 46), TextSize = 28, ZIndex = 26 })
+	self.RevealName.Text = string.upper(skin.name)
+	local g = self.RevealName:FindFirstChildOfClass("UIGradient") or UIKit.gradient(self.RevealName, K.White, tier.color)
+	g.Color = ColorSequence.new(C(255, 255, 255), tier.color:Lerp(K.White, 0.15))
+	self.RevealRays.ImageColor3 = tier.color
+	self.RevealGlow.ImageColor3 = tier.color
+	self.RevealRainbow = tier.rainbow == true
+	self.RevealBanner.Visible = true
+	juice:Flash(tier.color:Lerp(K.White, 0.5), if tier.order >= 5 then 0.9 else 0.7, 0.55)
+	juice:Slam(badge, 2.6, 0.3)
+	juice:Grow(self.RevealName, 0.08, 0.4)
+	juice:Grow(self.RevealLuckPill, 0.32, 0.36)
+	juice:Burst(self.RevealBanner, UDim2.new(0.5, 0, 0, 96), tier.color, 18 + tier.order * 4, 300 + tier.order * 30, 40)
+	juice:CountUp(self.RevealLuck, skin.luck, 0.55, function(v)
+		return "+" .. v .. "% LUCK"
+	end, "LetterPop")
+	UIKit.sound(if tier.order >= 5 then "RevealRare" else "RevealGood")
+	if tier.order >= 4 then
+		juice:Confetti(60 + tier.order * 12, { tier.color, tier.color2, K.White, K.Gold })
+	end
+	if tier.order >= 5 then
+		self.RevealStamp.Text = if tier.rainbow then "MYTHIC PULL!!!" else "LEGENDARY!!"
+		self.RevealStampGrad.Color = if tier.rainbow then ColorSequence.new(C(255, 140, 220), C(120, 220, 255)) else ColorSequence.new(C(255, 255, 200), C(255, 170, 40))
+		self.RevealStamp.Visible = true
+		juice:Slam(self.RevealStamp, 3, 0.36)
+		juice:Shake(self.RevealBanner, 18, 0.5)
+		task.delay(0.35, function()
+			juice:Rain(36, "Sparkle", { tier.color, tier.color2, K.Gold })
+			juice:Flash(K.White, 0.5, 0.4)
+		end)
+	end
+	self.RevealNew.Visible = isNew
+	if isNew then
+		juice:Slam(self.RevealNew, 2.2, 0.32)
+	end
+	task.spawn(function()
+		while self.RevealBanner.Visible and self.Revealing do
+			local t = os.clock()
+			self.RevealGlow.ImageTransparency = 0.25 + math.sin(t * 4) * 0.12
+			if self.RevealRainbow then
+				local c = Color3.fromHSV((t * 0.35) % 1, 0.6, 1)
+				self.RevealRays.ImageColor3 = c
+				self.RevealGlow.ImageColor3 = c
+			end
+			task.wait()
+		end
+	end)
+end
+
+function SkinCrateUI:SummaryChip(skin, index: number, count: number, isBest: boolean, isNew: boolean)
+	local tier = Skins.Tiers[skin.tier]
+	local w, h = self.ChipW or 170, 196
+	local chip = UIKit.frame(self.SummaryRow, { Name = skin.id, Size = UDim2.fromOffset(w, h), Color = tier.color, Color2 = tier.color2, Corner = 18, Stroke = if isBest then 6 else 4, ZIndex = 27 })
+	chip.LayoutOrder = index
+	if isBest then
+		chip:FindFirstChildOfClass("UIStroke").Color = C(255, 236, 120)
+		UIKit.rays(chip, { Size = UDim2.fromOffset(w * 2.2, w * 2.2), Position = UDim2.fromScale(0.5, 0.45), AnchorPoint = MID, Color = tier.color:Lerp(K.White, 0.3), Transparency = 0.45, ZIndex = 26, Speed = 30 })
+	end
+	local glow = UIKit.image(chip, "Glow", { Size = UDim2.fromOffset(w * 1.7, h * 1.5), Position = UDim2.fromScale(0.5, 0.5), AnchorPoint = MID, Color = tier.color, Transparency = 0.45, ZIndex = 26 })
+	glow.ScaleType = Enum.ScaleType.Stretch
+	UIKit.dress(chip, 18, K.White, 27)
+	local holder = UIKit.frame(chip, { Name = "Pic", Size = UDim2.new(1, -12, 0, 110), Position = UDim2.fromOffset(6, 6), Color = C(10, 12, 30), Transparency = 0.5, Corner = 12, ZIndex = 27 })
+	self:RodPicture(holder, skin.id, { ZIndex = 28, Spin = 50, Fx = false })
+	local name = UIKit.text(chip, { Name = "Name", Text = skin.name, Size = UDim2.new(1, -10, 0, 30), Position = UDim2.fromOffset(5, 118), Stroke = 3, ZIndex = 28 })
+	Instance.new("UITextSizeConstraint", name).MaxTextSize = 24
+	local pill = UIKit.frame(chip, { Name = "LuckPill", Size = UDim2.new(1, -16, 0, 34), Position = UDim2.new(0.5, 0, 1, -8), AnchorPoint = Vector2.new(0.5, 1), Color = C(150, 255, 110), Color2 = C(40, 170, 50), Corner = 10, Stroke = 3, ZIndex = 28 })
+	UIKit.text(pill, { Name = "Label", Text = "+" .. skin.luck .. "% LUCK", TextSize = 20, Stroke = 2, StrokeColor = C(16, 70, 20), ZIndex = 29 })
+	if count > 1 then
+		local b = UIKit.frame(chip, { Name = "Count", Size = UDim2.fromOffset(50, 32), Position = UDim2.new(1, 8, 0, -10), AnchorPoint = Vector2.new(1, 0), Color = C(255, 255, 255), Corner = 10, Stroke = 3, ZIndex = 30 })
+		UIKit.text(b, { Name = "Label", Text = "x" .. count, TextSize = 22, Color = K.Outline, Stroke = 0, ZIndex = 31 })
+	end
+	if isBest then
+		local crown = UIKit.frame(chip, { Name = "Best", Size = UDim2.fromOffset(92, 30), Position = UDim2.new(0.5, 0, 0, -16), AnchorPoint = Vector2.new(0.5, 0), Color = K.Gold, Color2 = K.GoldDark, Corner = 10, Stroke = 3, ZIndex = 31 })
+		UIKit.text(crown, { Name = "Label", Text = "BEST!", TextSize = 20, Stroke = 2, ZIndex = 32 })
+	elseif isNew then
+		local tag = UIKit.frame(chip, { Name = "New", Size = UDim2.fromOffset(70, 28), Position = UDim2.fromOffset(-8, -10), Color = C(255, 110, 60), Color2 = C(230, 40, 60), Corner = 9, Stroke = 3, ZIndex = 31 })
+		tag.Rotation = -8
+		UIKit.text(tag, { Name = "Label", Text = "NEW", TextSize = 18, Stroke = 2, ZIndex = 32 })
+	end
+	local delay = 0.25 + index * 0.16
+	self.Juice:Grow(chip, delay, 0.45)
+	task.delay(delay + 0.12, function()
+		if chip.Parent then
+			self.Juice:Burst(chip, UDim2.fromScale(0.5, 0.4), tier.color, 10 + tier.order * 2, 130, 30)
+			UIKit.sound("Cash", 0.9 + index * 0.1)
+		end
+	end)
+	return chip
+end
+
+function SkinCrateUI:ShowSummary(info, best: string?)
+	for _, c in self.SummaryRow:GetChildren() do
+		if c:IsA("GuiObject") then
+			c:Destroy()
+		end
+	end
+	local counts, order, fresh = {}, {}, {}
+	for _, r in info.results do
+		if not counts[r.id] then
+			table.insert(order, r.id)
+		end
+		counts[r.id] = (counts[r.id] or 0) + 1
+		if r.isNew then
+			fresh[r.id] = true
+		end
+	end
+	table.sort(order, function(a, b)
+		return Skins.ById[a].order > Skins.ById[b].order
+	end)
+	self.ChipW = if #order > 5 then 140 else 170
+	for index, id in order do
+		self:SummaryChip(Skins.ById[id], index, counts[id], id == best and #order > 1, fresh[id] == true)
+	end
+	self.SummaryTitle.Text = if info.source == "bundle" then "WINTER BUNDLE UNLOCKED!" else "YOU GOT " .. #info.results .. " SKIN" .. (if #info.results == 1 then "" else "S") .. "!"
+	self.SummaryCash.Text = ""
+	self.SummaryBest = best
+	local eq = self:Equipped()
+	local eqSkin = Skins.ById[eq]
+	local bestSkin = best and Skins.ById[best]
+	local better = bestSkin and (not eqSkin or bestSkin.luck > eqSkin.luck)
+	self.SummaryEquip.Visible = better == true
+	local done = self.Summary:FindFirstChild("Done")
+	if done then
+		done.Position = if better then UDim2.new(0.5, 10, 1, -16) else UDim2.new(0.5, 0, 1, -16)
+		done.AnchorPoint = if better then Vector2.new(0, 1) else Vector2.new(0.5, 1)
+	end
+	SkinStage.Shared:Shot("summary")
+	self.SummaryEquipLabel.Text = if bestSkin then "EQUIP " .. string.upper(bestSkin.name) else "EQUIP BEST"
+	self.Summary.Visible = true
+	self.Juice:Grow(self.Summary, 0, 0.4)
+	self.Juice:Slam(self.SummaryRibbon, 1.8, 0.38)
+	self.Juice:Confetti(70)
+	UIKit.sound("RevealGood")
+	if info.cash then
+		task.delay(0.35 + #order * 0.16, function()
+			self.Juice:CountUp(self.SummaryCash, info.cash, 0.7, function(v)
+				return "+" .. NumberFormat.money(v) .. " cash"
+			end, "LetterPop")
+		end)
+	end
+end
+
+function SkinCrateUI:FinishReveal()
+	self.Summary.Visible = false
+	self.RevealLayer.Visible = false
+	self.Revealing = false
+	self.Showing = nil
+	SkinStage.Shared:Resume()
+	if self.ReturnMode then
+		self:SetMode(self.ReturnMode)
+		self.ReturnMode = nil
+		return
+	end
+	self:Hide()
+end
+
+function SkinCrateUI:ShopCard(scroll: Instance, width: number, helpers, crate)
+	crate = crate or Skins.Crate
+	local pirate = crate == Skins.Pirate
+	local H = 372
+	local card = UIKit.frame(scroll, { Name = crate.key, Size = UDim2.fromOffset(width, H), Color = if pirate then C(32,152,164) else C(70,110,255), Color2 = if pirate then C(9,53,78) else C(150,60,220), GradientRotation = 60, Corner = 20, Stroke = 6, ZIndex = 12 })
+	card.LayoutOrder = helpers.NextOrder()
+	helpers.SparkleBack(card, 20, Vector2.new(150, H / 2 + 20), 620, C(200, 220, 255), {
+		{ 40, 80, 34 }, { 268, 100, 28 }, { 250, 300, 24, C(255, 240, 150) }, { 36, 280, 24, C(255, 240, 150) }, { 880, 60, 30, C(255, 240, 150) }, { 990, 150, 22 },
+	})
+	local art = UIKit.frame(card, { Name = "Art", Size = UDim2.fromOffset(244, 260), Position = UDim2.fromOffset(18, H / 2 - 8), AnchorPoint = Vector2.new(0, 0.5), Transparency = 1, ZIndex = 14 })
+	if pirate then
+		local treasure = ReplicatedStorage.Assets.Shop:FindFirstChild("PirateSkinsCrate")
+		if treasure then UIKit.viewModel(art, treasure, {Dir=Vector3.new(.42,.3,-1),Zoom=1.12,ZIndex=15}) end
+	else
+		self:SkinAura(art, "prismatic", { ZIndex = 14, GlowScale = 1.05, Rays = true, Sparkles = 0, Motes = 0 })
+		self:RodPicture(art, "prismatic", { ZIndex = 14, Spin = 30, Zoom = 0.85, Rod = "galaxy" })
+	end
+	helpers.Bob(art, 6, 1.8)
+	local X0 = 300
+	local title = UIKit.text(card, { Name = "Title", Text = string.upper(crate.name), TextSize = if pirate then 45 else 52, Size = UDim2.fromOffset(560, 58), Position = UDim2.fromOffset(X0 - 14, 10), XAlign = LEFT, Stroke = 6, StrokeColor = C(30, 16, 80), ZIndex = 16 })
+	UIKit.gradient(title, C(255, 255, 255), if pirate then C(240,184,52) else C(180, 220, 255))
+	local tag = UIKit.frame(card, { Name = "Tag", Size = UDim2.fromOffset(104, 40), Position = UDim2.fromOffset(width - 104 - 22, 18), Color = C(255, 90, 160), Color2 = C(200, 40, 120), GradientRotation = 0, Corner = 10, Stroke = 4, ZIndex = 16 })
+	tag.Rotation = -4
+	UIKit.text(tag, { Name = "Label", Text = "NEW!", TextSize = 24, Stroke = 3, ZIndex = 17 })
+	helpers.Sway(tag, 4, 3)
+	UIKit.text(card, { Name = "Text", Text = "Skins give your rod bonus LUCK + epic VFX!", TextSize = 26, Size = UDim2.fromOffset(700, 30), Position = UDim2.fromOffset(X0 - 12, 66), XAlign = LEFT, Stroke = 4, ZIndex = 16 })
+	local pill = UIKit.frame(card, { Name = "Countdown", Size = UDim2.fromOffset(250, 42), Position = UDim2.fromOffset(18, 14), Color = C(20, 16, 56), Transparency = 0.15, Corner = 12, Stroke = 4, ZIndex = 18 })
+	local countdown = UIKit.text(pill, { Name = "Label", Text = "", TextSize = 20, Size = UDim2.new(1, -16, 1, 0), Position = UDim2.fromOffset(8, 0), Color = C(200, 230, 255), Stroke = 3, ZIndex = 19 })
+	local n = #crate.pool
+	local tileW = math.floor((width - X0 - 16 - (n - 1) * 8) / n)
+	for i, skin in crate.pool do
+		local tier = Skins.Tiers[skin.tier]
+		local x = X0 + (i - 1) * (tileW + 8)
+		UIKit.text(card, { Name = "Chance" .. i, Text = skin.chance .. "%", TextSize = 26, Size = UDim2.fromOffset(tileW, 28), Position = UDim2.fromOffset(x, 102), Color = if i == n then K.Gold else K.White, Stroke = 4, ZIndex = 16 })
+		local tile = UIKit.frame(card, { Class = "TextButton", Name = "Thumb" .. i, Size = UDim2.fromOffset(tileW, 120), Position = UDim2.fromOffset(x, 132), Color = tier.color, Color2 = tier.color2, Corner = 10, Stroke = if i == n then 5 else 4, ZIndex = 15 })
+		tile.Text = ""
+		tile.AutoButtonColor = false
+		local holder = UIKit.frame(tile, { Name = "Pic", Size = UDim2.new(1, -8, 0, 72), Position = UDim2.fromOffset(4, 4), Color = C(10, 12, 30), Transparency = 0.55, Corner = 8, ZIndex = 15 })
+		holder.ClipsDescendants = true
+		self:SkinAura(holder, skin.id, { ZIndex = 16, GlowScale = 1.7, Sparkles = 0, Motes = 0 })
+		self:RodPicture(holder, skin.id, { ZIndex = 16 })
+		UIKit.text(tile, { Name = "Name", Text = skin.name, Size = UDim2.new(1, -6, 0, 20), Position = UDim2.fromOffset(3, 78), Stroke = 3, ZIndex = 16 })
+		UIKit.text(tile, { Name = "Luck", Text = "+" .. skin.luck .. "% Luck", TextSize = 17, Size = UDim2.new(1, -6, 0, 18), Position = UDim2.fromOffset(3, 98), Color = C(150, 255, 130), Stroke = 2, ZIndex = 16 })
+		tile.Activated:Connect(function()
+			UIKit.sound("Click")
+			self:Browse(crate,skin.id,"Shop")
+		end)
+		if tier.rainbow then
+			table.insert(self.ShopRainbows, tile:FindFirstChildOfClass("UIGradient"))
+		end
+	end
+	local y = 262
+	local EYE = 60
+	self:EyeButton(card, EYE, { Name = "Preview", Position = UDim2.fromOffset(X0, y + 30), ZIndex = 18, OnClick = function()
+		self:Browse(crate,nil,"Shop")
+	end })
+	local bx0 = X0 + EYE + 10
+	local count = #crate.buy
+	local bw = math.floor((width - bx0 - 16 - (count - 1) * 10) / count)
+	for i, option in crate.buy do
+		local x = bx0 + (i - 1) * (bw + 10)
+		UIKit.text(card, { Name = "Count" .. i, Text = "Buy x" .. option.count, TextSize = 24, Size = UDim2.fromOffset(bw, 26), Position = UDim2.fromOffset(x, y), Stroke = 4, ZIndex = 16 })
+		local b, priceLabel = UIKit.button(card, { Name = "Buy" .. i, Text = ROBUX .. " " .. option.robux, Size = UDim2.fromOffset(bw, 60), Position = UDim2.fromOffset(x, y + 30), Color = C(150, 250, 70), Color2 = C(40, 190, 30), Corner = 12, Stroke = 5, TextStroke = 4, ZIndex = 16, OnClick = function()
+			if pirate and not self:Price(option) then return end
+			local target = if Rules.Enabled("PirateSkins") then helpers.GiftTarget() else nil
+			if target then self:SendGift(target, option) else self:Buy(option) end
+		end })
+		if pirate then
+			local function refresh()
+				local price = self:Price(option)
+				b.Interactable = price ~= nil
+				priceLabel.Text = ROBUX .. " " .. (price or option.robux)
+				UIKit.setButtonColor(b, if price then K.Green else K.Grey, if price then K.GreenDark else K.GreyDark)
+				if self.CrateUI.IsOpen then self.CrateUI:Refresh() end
+			end
+			refresh()
+			self:FetchPrice(option,refresh)
+		end
+		helpers.Gleam(b, { Corner = 12, ZIndex = 16, Period = 2.6 + i * 0.3, Strength = 0.7 })
+		if option.best then
+			helpers.GlowBehind(b)
+		end
+	end
+	if pirate then
+		countdown.Text = "BUCCANEER BAY"
+		return card
+	end
+	local function tick()
+		local now = workspace:GetServerTimeNow()
+		local left = Skins.SecondsLeft(Skins.Crate.endsAt, now)
+		if left <= 0 then
+			card:SetAttribute("Ended", true)
+			card.Visible = false
+			return false
+		end
+		countdown.Text = "Leaves In: " .. Skins.Countdown(left, true)
+		return true
+	end
+	tick()
+	task.spawn(function()
+		while card.Parent and tick() do
+			task.wait(1)
+		end
+	end)
+	return card
+end
+
+function SkinCrateUI:BundleCard(scroll: Instance, width: number, helpers)
+	local bundle = Skins.Bundle
+	local H = 340
+	local card = UIKit.frame(scroll, { Name = "WinterBundle", Size = UDim2.fromOffset(width, H), Color = C(60, 200, 230), Color2 = C(70, 50, 190), GradientRotation = 50, Corner = 20, Stroke = 6, ZIndex = 12 })
+	card.LayoutOrder = helpers.NextOrder()
+	card.ClipsDescendants = true
+	helpers.SparkleBack(card, 20, Vector2.new(width / 2, H / 2), 900, C(220, 250, 255), {
+		{ 40, 60, 30 }, { 300, 40, 24, C(255, 240, 150) }, { 620, 70, 26 }, { 960, 50, 32, C(255, 240, 150) }, { 520, 300, 22 },
+	})
+	local title = UIKit.text(card, { Name = "Title", Text = string.upper(bundle.name), TextSize = 50, Size = UDim2.fromOffset(640, 56), Position = UDim2.fromOffset(20, 10), XAlign = LEFT, Stroke = 6, StrokeColor = C(20, 30, 80), ZIndex = 16 })
+	UIKit.gradient(title, C(255, 255, 255), C(190, 240, 255))
+	local tag = UIKit.frame(card, { Name = "Tag", Size = UDim2.fromOffset(132, 40), Position = UDim2.fromOffset(width - 132 - 22, 18), Color = C(255, 70, 90), Color2 = C(200, 30, 60), GradientRotation = 0, Corner = 10, Stroke = 4, ZIndex = 16 })
+	tag.Rotation = -4
+	UIKit.text(tag, { Name = "Label", Text = "LIMITED", TextSize = 24, Stroke = 3, ZIndex = 17 })
+	helpers.Sway(tag, 4, 3)
+	UIKit.text(card, { Name = "Text", Text = "Only " .. bundle.stock .. " ever sold across ALL servers!", TextSize = 25, Size = UDim2.fromOffset(700, 30), Position = UDim2.fromOffset(22, 64), XAlign = LEFT, Stroke = 4, ZIndex = 16 })
+	local rewards = UIKit.frame(card, { Name = "Rewards", Size = UDim2.fromOffset(640, 200), Position = UDim2.fromOffset(20, 104), Transparency = 1, ZIndex = 15 })
+	for i, id in bundle.skins do
+		local skin = Skins.ById[id]
+		local tier = Skins.Tiers[skin.tier]
+		local x = (i - 1) * 210
+		local tile = UIKit.frame(rewards, { Name = id, Size = UDim2.fromOffset(196, 196), Position = UDim2.fromOffset(x, 0), Color = tier.color, Color2 = tier.color2, Corner = 14, Stroke = 4, ZIndex = 15 })
+		local holder = UIKit.frame(tile, { Name = "Pic", Size = UDim2.new(1, -10, 0, 120), Position = UDim2.fromOffset(5, 5), Color = C(10, 12, 30), Transparency = 0.5, Corner = 10, ZIndex = 15 })
+		self:RodPicture(holder, id, { ZIndex = 16, Spin = 40 + i * 10 })
+		UIKit.text(tile, { Name = "Name", Text = skin.name, Size = UDim2.new(1, -10, 0, 26), Position = UDim2.fromOffset(5, 128), Stroke = 3, ZIndex = 16 })
+		UIKit.text(tile, { Name = "Luck", Text = "+" .. skin.luck .. "% Luck", TextSize = 22, Size = UDim2.new(1, -10, 0, 24), Position = UDim2.fromOffset(5, 158), Color = C(150, 255, 130), Stroke = 3, ZIndex = 16 })
+		helpers.Bob(tile, 3, 2, i * 1.3)
+	end
+	local cashTile = UIKit.frame(rewards, { Name = "Cash", Size = UDim2.fromOffset(196, 196), Position = UDim2.fromOffset(420, 0), Color = C(110, 235, 100), Color2 = C(30, 150, 60), Corner = 14, Stroke = 4, ZIndex = 15 })
+	UIKit.icon(cashTile, "Cash", { Size = UDim2.fromOffset(110, 110), Position = UDim2.new(0.5, 0, 0, 8), AnchorPoint = Vector2.new(0.5, 0), ZIndex = 16 })
+	UIKit.text(cashTile, { Name = "Pct", Text = "+" .. bundle.cashPct .. "% Best Fish", Size = UDim2.new(1, -10, 0, 26), Position = UDim2.fromOffset(5, 122), Stroke = 3, ZIndex = 16 })
+	local cashValue = UIKit.text(cashTile, { Name = "Amount", Text = "", TextSize = 24, Size = UDim2.new(1, -10, 0, 26), Position = UDim2.fromOffset(5, 156), Color = K.Cash, StrokeColor = K.CashStroke, Stroke = 3, ZIndex = 16 })
+	local side = UIKit.frame(card, { Name = "Side", Size = UDim2.fromOffset(width - 690, H - 110), Position = UDim2.fromOffset(676, 100), Transparency = 1, ZIndex = 15 })
+	local stockBack = UIKit.frame(side, { Name = "Stock", Size = UDim2.new(1, -20, 0, 44), Position = UDim2.fromOffset(10, 6), Color = C(14, 18, 50), Corner = 14, Stroke = 4, ZIndex = 33 })
+	local stockFill = UIKit.frame(stockBack, { Name = "Fill", Size = UDim2.fromScale(1, 1), Color = C(255, 214, 70), Color2 = C(240, 120, 20), GradientRotation = 0, Corner = 14, ZIndex = 34 })
+	local stockLabel = UIKit.text(stockBack, { Name = "Label", Text = "", TextSize = 24, Stroke = 3, ZIndex = 35 })
+	local buyButton, buyLabel = UIKit.button(side, { Name = "Buy", Text = ROBUX .. " " .. bundle.robux, Size = UDim2.new(1, -20, 0, 78), Position = UDim2.fromOffset(10, 66), Color = C(150, 250, 70), Color2 = C(40, 190, 30), Corner = 14, Stroke = 5, TextStroke = 4, ZIndex = 16, OnClick = function()
+		if card:GetAttribute("SoldOut") then
+			Toasts.Show("info", "Sold out! A new bundle comes with the next update")
+			return
+		end
+		self:Buy(bundle, true)
+	end })
+	helpers.Gleam(buyButton, { Corner = 14, ZIndex = 16, Period = 2.4, Strength = 0.7 })
+	helpers.GlowBehind(buyButton)
+	local note = UIKit.text(side, { Name = "Note", Text = "Tradable  •  Not in the crate", TextSize = 20, Size = UDim2.new(1, -20, 0, 26), Position = UDim2.fromOffset(10, 150), Color = C(220, 240, 255), Stroke = 3, ZIndex = 16 })
+	local sold = UIKit.frame(card, { Name = "SoldOut", Size = UDim2.fromScale(1, 1), Color = C(10, 12, 26), Transparency = 0.35, ZIndex = 30 })
+	sold.Visible = false
+	local ribbon = UIKit.frame(sold, { Name = "Ribbon", Size = UDim2.fromOffset(1400, 86), Position = UDim2.fromScale(0.5, 0.56), AnchorPoint = MID, Color = C(240, 50, 70), Color2 = C(180, 20, 40), Stroke = 6, ZIndex = 31 })
+	ribbon.Rotation = -8
+	UIKit.text(ribbon, { Name = "Label", Text = "SOLD OUT", TextSize = 64, Stroke = 6, ZIndex = 32 })
+	local soldTimer = UIKit.text(sold, { Name = "Timer", Text = "", TextSize = 32, Size = UDim2.fromOffset(700, 40), Position = UDim2.new(0.5, 0, 0.56, 88), AnchorPoint = MID, Color = C(220, 235, 255), Stroke = 4, ZIndex = 32 })
+	local function tick()
+		local now = workspace:GetServerTimeNow()
+		local left = Skins.SecondsLeft(bundle.endsAt, now)
+		if left <= 0 then
+			card:SetAttribute("Ended", true)
+			card.Visible = false
+			return false
+		end
+		local stock = tonumber(ReplicatedStorage:GetAttribute("WinterBundleStock")) or bundle.stock
+		local soldCount = math.clamp(tonumber(ReplicatedStorage:GetAttribute("WinterBundleSold")) or 0, 0, stock)
+		local remaining = stock - soldCount
+		stockLabel.Text = remaining .. " / " .. stock .. " left"
+		stockFill.Size = UDim2.fromScale(math.max(remaining / stock, 0.02), 1)
+		stockFill.Visible = remaining > 0
+		local soldOut = remaining <= 0
+		card:SetAttribute("SoldOut", soldOut)
+		sold.Visible = soldOut
+		buyButton.Active = not soldOut
+		buyLabel.Text = if soldOut then "SOLD OUT" else ROBUX .. " " .. bundle.robux
+		UIKit.setButtonColor(buyButton, if soldOut then K.GreyDark else C(150, 250, 70), if soldOut then C(64, 66, 80) else C(40, 190, 30))
+		local s = math.floor(left)
+		soldTimer.Text = string.format("New bundle in %02dd:%02dh:%02dm", s // 86400, (s % 86400) // 3600, (s % 3600) // 60)
+		local Products = require(Shared.Data.Products)
+		local best = Products.SpiritBest({ DataClient.Get("Backpack") or {}, DataClient.Get("Placed") or {}, DataClient.Get("Aquarium") or {} })
+		cashValue.Text = "+" .. NumberFormat.money(math.max(1000, math.floor(best * bundle.cashPct / 100 * 3600)))
+		return true
+	end
+	tick()
+	task.spawn(function()
+		while card.Parent and tick() do
+			task.wait(1)
+		end
+	end)
+	return card
+end
+
+function SkinCrateUI:Start()
+	self.ShopRainbows = self.ShopRainbows or {}
+	self.Rainbows = self.Rainbows or {}
+	task.spawn(function()
+		pcall(function()
+			vfx("SkinsCrateOpeningVFX").Prepare()
+		end)
+	end)
+	Players.LocalPlayer:GetAttributeChangedSignal("InPirateRaid"):Connect(function()
+		task.delay(0.6, function()
+			self:AfterRaid()
+		end)
+	end)
+	local revealed = Remotes:WaitForChild("SkinRevealed", 30)
+	if revealed then
+		revealed.OnClientEvent:Connect(function(info)
+			task.spawn(function()
+				local ok, err = pcall(self.Reveal, self, info)
+				if not ok then
+					warn("[SkinCrateUI] " .. tostring(err))
+					self.Revealing = false
+					self:Hide()
+				end
+			end)
+		end)
+	end
+	local function refresh()
+		if self.Open and not self.Revealing then
+			self:Refresh()
+		end
+	end
+	DataClient.Observe("SkinsOwned", refresh)
+	DataClient.Observe("EquippedSkin", refresh)
+	local nextShownCheck = 0
+	RunService.Heartbeat:Connect(function()
+		local t = os.clock()
+		local recheck = t >= nextShownCheck
+		if recheck then
+			nextShownCheck = t + 0.25
+		end
+		if not self.Open then
+			for i = #self.Auras, 1, -1 do
+				local a = self.Auras[i]
+				if recheck and a.glow.Parent then
+					a.shown = shownOnScreen(a.glow)
+				end
+				if not a.glow.Parent then
+					table.remove(self.Auras, i)
+				elseif a.shown then
+					local s = math.sin(t * 2.2 + a.phase)
+					a.glow.ImageTransparency = 0.12 - s * 0.1
+					a.core.ImageTransparency = 0.45 - s * 0.12
+					for j, m in a.motes do
+						local p = (t * m.speed + m.offset + a.phase) % 1
+						m.img.Position = UDim2.fromScale(m.x + math.sin(t * 2 + j) * 0.05, 0.95 - p * 0.9)
+						m.img.ImageTransparency = 0.05 + math.abs(p - 0.5) * 1.9
+						local k = m.size * (1.1 - p * 0.5)
+						m.img.Size = UDim2.fromOffset(k, k)
+						if a.rainbow then
+							m.img.ImageColor3 = Color3.fromHSV((t * 0.4 + j * 0.17) % 1, 0.6, 1)
+						end
+					end
+					if a.rainbow then
+						a.glow.ImageColor3 = Color3.fromHSV((t * 0.3 + a.phase * 0.1) % 1, 0.7, 1)
+					else
+						a.glow.ImageColor3 = a.skin.accent:Lerp(a.skin.accent2, 0.5 + s * 0.5)
+					end
+				end
+			end
+		end
+		if not self.Open then
+			for i = #self.Pictures, 1, -1 do
+				local p = self.Pictures[i]
+				if not p.vp.Parent then
+					table.remove(self.Pictures, i)
+				else
+					if recheck or p.shown == nil then
+						p.shown = shownOnScreen(p.vp)
+					end
+					if p.shown then
+						local dir = CFrame.Angles(0, t * p.speed, 0):VectorToWorldSpace(p.dir)
+						p.cam.CFrame = CFrame.lookAt(p.at + dir * p.dist, p.at)
+					end
+				end
+			end
+		end
+		if #self.ShopRainbows == 0 then
+			return
+		end
+		for _, g in self.ShopRainbows do
+			if g.Parent then
+				g.Color = ColorSequence.new(Color3.fromHSV((t * 0.3) % 1, 0.65, 1), Color3.fromHSV((t * 0.3 + 0.35) % 1, 0.75, 1))
+			end
+		end
+	end)
+end
+
+function SkinCrateUI.Register1219(key)
+	if key ~= "PirateSkins" then return false end
+	local owner = SkinCrateUI.Shared
+	owner.Player:GetAttributeChangedSignal("CratesAllowed"):Connect(function()
+		if owner.Player:GetAttribute("CratesAllowed") ~= true then
+			local picker = owner.Root and owner.Root:FindFirstChild("GiftPicker")
+			if picker then picker:Destroy() end
+			if owner.Open and not owner.Revealing then
+				if owner.Mode == "crate" then owner:Hide(true)
+				elseif owner.Mode == "locker" then
+					local skin = Skins.ById[owner.Selected]
+					if skin and skin.crate and owner:Owned(skin.id) == 0 then owner:Select(Skins.List[1].id, true) end
+					owner:Refresh()
+				end
+			end
+		end
+	end)
+	return true
+end
+SkinCrateUI.Shared = SkinCrateUI.new()
+SkinCrateUI.Shared.ShopRainbows = {}
+SkinCrateUI.Shared.Rainbows = {}
+
+return SkinCrateUI
