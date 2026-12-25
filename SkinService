@@ -1,0 +1,176 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local Skins = require(ReplicatedStorage:WaitForChild("Shared").Data.Skins)
+local PlayerData = require(script.Parent.PlayerData)
+
+local SkinService = {}
+SkinService.__index = SkinService
+
+function SkinService.new(remotes: Folder)
+	local self = setmetatable({}, SkinService)
+	self.Remotes = remotes
+	self.Rng = Random.new()
+	self.LastAction = {}
+	self.Action = self:Remote("SkinAction", "RemoteFunction")
+	self.Revealed = self:Remote("SkinRevealed", "RemoteEvent")
+	return self
+end
+
+function SkinService:Remote(name: string, class: string)
+	local r = self.Remotes:FindFirstChild(name)
+	if not r then
+		r = Instance.new(class)
+		r.Name = name
+		r.Parent = self.Remotes
+	end
+	return r
+end
+
+function SkinService:Owned(data, id: string): number
+	local owned = data and data.SkinsOwned
+	return if type(owned) == "table" then math.max(0, math.floor(tonumber(owned[id]) or 0)) else 0
+end
+
+function SkinService:Ensure(data)
+	if type(data.SkinsOwned) ~= "table" then
+		data.SkinsOwned = { _ = 0 }
+	end
+	if type(data.EquippedSkin) ~= "string" then
+		data.EquippedSkin = ""
+	end
+end
+
+function SkinService:Apply(player: Player)
+	local data = PlayerData.Get(player)
+	if not data then
+		return
+	end
+	self:Ensure(data)
+	local id = data.EquippedSkin
+	if id ~= "" and (not Skins.ById[id] or self:Owned(data, id) <= 0) then
+		data.EquippedSkin = ""
+		id = ""
+		PlayerData.Sync(player, "EquippedSkin")
+	end
+	player:SetAttribute("RodSkin", if id ~= "" then id else nil)
+	player:SetAttribute("SkinLuck", if id ~= "" then Skins.LuckOf(id) else nil)
+end
+
+function SkinService:Grant(player: Player, id: string, count: number?): boolean
+	local data = PlayerData.Get(player)
+	if not data or not Skins.ById[id] then
+		return false
+	end
+	self:Ensure(data)
+	data.SkinsOwned[id] = self:Owned(data, id) + (count or 1)
+	PlayerData.Sync(player, "SkinsOwned")
+	self:Apply(player)
+	return true
+end
+
+function SkinService:Take(player: Player, id: string, count: number): boolean
+	local data = PlayerData.Get(player)
+	if not data then
+		return false
+	end
+	self:Ensure(data)
+	local have = self:Owned(data, id)
+	if have < count then
+		return false
+	end
+	data.SkinsOwned[id] = if have - count > 0 then have - count else nil
+	PlayerData.Sync(player, "SkinsOwned")
+	self:Apply(player)
+	return true
+end
+
+function SkinService:Equip(player: Player, id: any): (boolean, string?)
+	local data = PlayerData.Get(player)
+	if not data then
+		return false, "Still loading"
+	end
+	self:Ensure(data)
+	if id == "" or id == nil then
+		data.EquippedSkin = ""
+	elseif type(id) ~= "string" or not Skins.ById[id] then
+		return false, "Unknown skin"
+	elseif self:Owned(data, id) <= 0 then
+		return false, "You don't own that skin"
+	else
+		data.EquippedSkin = id
+	end
+	PlayerData.Sync(player, "EquippedSkin")
+	self:Apply(player)
+	return true
+end
+
+function SkinService:OpenCrate(player: Player, option, crate): boolean
+	crate = crate or Skins.Crate
+	if Skins.Crates[crate.key] ~= crate or not table.find(crate.buy, option) then return false end
+	if crate == Skins.Pirate and (player:GetAttribute("CratesAllowed") ~= true
+		or self.Remotes:GetAttribute("Update1219_PirateSkins") ~= 1) then return false end
+	local data = PlayerData.Get(player)
+	if not data or type(option) ~= "table" then
+		return false
+	end
+	self:Ensure(data)
+	local results = {}
+	for _ = 1, option.count do
+		local s = Skins.Roll(self.Rng, crate.key)
+		local isNew = self:Owned(data, s.id) == 0
+		data.SkinsOwned[s.id] = self:Owned(data, s.id) + 1
+		table.insert(results, { id = s.id, isNew = isNew })
+	end
+	PlayerData.Sync(player, "SkinsOwned")
+	self:Apply(player)
+	self.Revealed:FireClient(player, { source = "crate", results = results })
+	return true
+end
+
+function SkinService:HandleAction(player: Player, action: any, id: any)
+	local now = os.clock()
+	if (self.LastAction[player] or 0) > now - 0.25 then
+		return false, "Slow down"
+	end
+	self.LastAction[player] = now
+	if action == "equip" then
+		return self:Equip(player, id)
+	elseif action == "unequip" then
+		return self:Equip(player, "")
+	end
+	return false, "Unknown action"
+end
+
+function SkinService:Start(shopService)
+	shopService.OnSkinCrate = function(player, option, crate)
+		return self:OpenCrate(player, option, crate)
+	end
+	self.Action.OnServerInvoke = function(player, action, id)
+		if not require(script.Parent.WorldService).W1(player) then return false, "Return to the lobby first" end
+		local ok, a, b = pcall(self.HandleAction, self, player, action, id) 
+		if not ok then
+			warn("[SkinService] " .. tostring(a))
+			return false, "Something went wrong"
+		end
+		return a, b
+	end
+	PlayerData.Loaded:Connect(function(player)
+		self:Apply(player)
+	end)
+	for _, player in Players:GetPlayers() do
+		if PlayerData.Get(player) then
+			self:Apply(player)
+		end
+	end
+	Players.PlayerRemoving:Connect(function(player)
+		self.LastAction[player] = nil
+	end)
+end
+
+function SkinService.Init(remotes: Folder, shopService)
+	SkinService.Shared = SkinService.new(remotes)
+	SkinService.Shared:Start(shopService)
+	return SkinService.Shared
+end
+
+return SkinService
